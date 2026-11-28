@@ -97,7 +97,8 @@ namespace {
 template <typename T>
 void CopyArgumentData(std::span<const u8> data, T& variable) {
     ASSERT(data.size() >= sizeof(T));
-    // A soft assert only logs: read no more than the storage holds.
+    // A soft assert only logs: zero the argument, then read no more than the storage holds.
+    variable = T{};
     std::memcpy(&variable, data.data(), (std::min)(data.size(), sizeof(T)));
 }
 
