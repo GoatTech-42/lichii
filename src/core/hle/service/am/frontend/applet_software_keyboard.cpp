@@ -267,8 +267,14 @@ void SoftwareKeyboard::InitializeForeground() {
     std::memcpy(initial_string.data(), work_buffer.data() + initial_string_offset,
                 initial_string_chars * sizeof(char16_t));
 
-    initial_text = Common::UTF16StringFromFixedZeroTerminatedBuffer(initial_string.data(),
-                                                                    initial_string.size());
+    if (initial_string.empty()) {
+        initial_text.clear();
+    } else {
+        // Pass an explicit view: a raw pointer would be scanned for NUL with no bound.
+        initial_text = Common::UTF16StringFromFixedZeroTerminatedBuffer(
+            std::u16string_view{initial_string.data(), initial_string.size()},
+            initial_string.size());
+    }
 
     LOG_DEBUG(Service_AM, "\nInitial Text: {}", Common::UTF16ToUTF8(initial_text));
 
@@ -315,11 +321,14 @@ void SoftwareKeyboard::ProcessTextCheck() {
             swkbd_text_check.text_check_result == SwkbdTextCheckResult::Confirm) {
             return swkbd_config_common.use_utf8
                        ? Common::UTF8ToUTF16(Common::StringFromFixedZeroTerminatedBuffer(
-                             reinterpret_cast<const char*>(
-                                 swkbd_text_check.text_check_message.data()),
+                             std::string_view{reinterpret_cast<const char*>(
+                                                  swkbd_text_check.text_check_message.data()),
+                                              swkbd_text_check.text_check_message.size() *
+                                                  sizeof(char16_t)},
                              swkbd_text_check.text_check_message.size() * sizeof(char16_t)))
                        : Common::UTF16StringFromFixedZeroTerminatedBuffer(
-                             swkbd_text_check.text_check_message.data(),
+                             std::u16string_view{swkbd_text_check.text_check_message.data(),
+                                                 swkbd_text_check.text_check_message.size()},
                              swkbd_text_check.text_check_message.size());
         } else {
             return u"";
@@ -516,16 +525,22 @@ void SoftwareKeyboard::ChangeState(SwkbdState state) {
 
 void SoftwareKeyboard::InitializeFrontendNormalKeyboard() {
     std::u16string ok_text = Common::UTF16StringFromFixedZeroTerminatedBuffer(
-        swkbd_config_common.ok_text.data(), swkbd_config_common.ok_text.size());
+        std::u16string_view{swkbd_config_common.ok_text.data(), swkbd_config_common.ok_text.size()},
+        swkbd_config_common.ok_text.size());
 
     std::u16string header_text = Common::UTF16StringFromFixedZeroTerminatedBuffer(
-        swkbd_config_common.header_text.data(), swkbd_config_common.header_text.size());
+        std::u16string_view{swkbd_config_common.header_text.data(),
+                            swkbd_config_common.header_text.size()},
+        swkbd_config_common.header_text.size());
 
     std::u16string sub_text = Common::UTF16StringFromFixedZeroTerminatedBuffer(
-        swkbd_config_common.sub_text.data(), swkbd_config_common.sub_text.size());
+        std::u16string_view{swkbd_config_common.sub_text.data(), swkbd_config_common.sub_text.size()},
+        swkbd_config_common.sub_text.size());
 
     std::u16string guide_text = Common::UTF16StringFromFixedZeroTerminatedBuffer(
-        swkbd_config_common.guide_text.data(), swkbd_config_common.guide_text.size());
+        std::u16string_view{swkbd_config_common.guide_text.data(),
+                            swkbd_config_common.guide_text.size()},
+        swkbd_config_common.guide_text.size());
 
     const u32 max_text_length =
         swkbd_config_common.max_text_length > 0 &&
@@ -607,7 +622,8 @@ void SoftwareKeyboard::InitializeFrontendInlineKeyboardOld() {
     const auto& appear_arg = swkbd_calc_arg_old.appear_arg;
 
     std::u16string ok_text = Common::UTF16StringFromFixedZeroTerminatedBuffer(
-        appear_arg.ok_text.data(), appear_arg.ok_text.size());
+        std::u16string_view{appear_arg.ok_text.data(), appear_arg.ok_text.size()},
+        appear_arg.ok_text.size());
 
     const u32 max_text_length =
         appear_arg.max_text_length > 0 && appear_arg.max_text_length <= DEFAULT_MAX_TEXT_LENGTH
@@ -650,7 +666,8 @@ void SoftwareKeyboard::InitializeFrontendInlineKeyboardNew() {
     const auto& appear_arg = swkbd_calc_arg_new.appear_arg;
 
     std::u16string ok_text = Common::UTF16StringFromFixedZeroTerminatedBuffer(
-        appear_arg.ok_text.data(), appear_arg.ok_text.size());
+        std::u16string_view{appear_arg.ok_text.data(), appear_arg.ok_text.size()},
+        appear_arg.ok_text.size());
 
     const u32 max_text_length =
         appear_arg.max_text_length > 0 && appear_arg.max_text_length <= DEFAULT_MAX_TEXT_LENGTH
@@ -876,7 +893,9 @@ void SoftwareKeyboard::RequestCalc(std::span<const u8> request_data) {
 void SoftwareKeyboard::RequestCalcOld() {
     if (swkbd_calc_arg_common.flags.set_input_text) {
         current_text = Common::UTF16StringFromFixedZeroTerminatedBuffer(
-            swkbd_calc_arg_old.input_text.data(), swkbd_calc_arg_old.input_text.size());
+            std::u16string_view{swkbd_calc_arg_old.input_text.data(),
+                                swkbd_calc_arg_old.input_text.size()},
+            swkbd_calc_arg_old.input_text.size());
     }
 
     if (swkbd_calc_arg_common.flags.set_cursor_position) {
@@ -926,7 +945,9 @@ void SoftwareKeyboard::RequestCalcOld() {
 void SoftwareKeyboard::RequestCalcNew() {
     if (swkbd_calc_arg_common.flags.set_input_text) {
         current_text = Common::UTF16StringFromFixedZeroTerminatedBuffer(
-            swkbd_calc_arg_new.input_text.data(), swkbd_calc_arg_new.input_text.size());
+            std::u16string_view{swkbd_calc_arg_new.input_text.data(),
+                                swkbd_calc_arg_new.input_text.size()},
+            swkbd_calc_arg_new.input_text.size());
     }
 
     if (swkbd_calc_arg_common.flags.set_cursor_position) {
