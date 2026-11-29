@@ -1481,11 +1481,13 @@ std::unique_ptr<GraphicsPipeline> PipelineCache::TranslateCachedGraphics(
         incomplete = true;
         return nullptr;
     }
-    // A translation the conservative answers let succeed can still rest on a guessed
-    // classification: cache the pipeline and the guess stays all session. Send the record to
-    // live recapture like one that never built; the first draw builds from the values the game
-    // binds, and drops the guessed pipeline here.
-    incomplete = GraphicsRecordLacksRecordedValue(envs, host_info.EnvironmentReadProperties());
+    const u32 read_properties = host_info.EnvironmentReadProperties();
+    incomplete = std::ranges::any_of(envs, [read_properties](const FileEnvironment& env) {
+        return env.LacksRecordedValue(read_properties);
+    });
+    if (incomplete) {
+        return nullptr;
+    }
     return pipeline;
 }
 
