@@ -116,7 +116,16 @@ static QStringList GetModFoldersImpl(const QString& root, const QString& fallbac
             // Rename the existing mod folder.
             const auto new_path = std_path.parent_path() / name.toStdString();
             if (new_path != std_path) {
-                fs::remove_all(new_path);
+                // The source can be the user's own folder here, so never delete
+                // what the target name already holds.
+                std::error_code exists_ec;
+                if (fs::exists(new_path, exists_ec)) {
+                    QtCommon::Frontend::Critical(
+                        tr("Mod Install Failed"),
+                        tr("A folder named %1 already exists.\nRename or remove it and try again.")
+                            .arg(QString::fromStdString(new_path.filename().string())));
+                    return {};
+                }
                 fs::rename(std_path, new_path);
             }
             std_path = new_path;
