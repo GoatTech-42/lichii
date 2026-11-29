@@ -37,10 +37,17 @@ LooseDumpPlacement PlaceLooseDump(const std::filesystem::path& main_file) {
     if (EqualsIgnoreCase(dir.filename().string(), "exefs")) {
         dir = dir.parent_path();
     }
+    // An explicit base/update(s) marker ends the walk: its parent is the game
+    // folder. Without a marker, bare hexadecimal levels (version folders, a
+    // title-id level) are still storage levels, so keep ascending.
     while (IsLooseDumpStorageLevel(dir.filename().string())) {
         const std::string name = dir.filename().string();
-        if (EqualsIgnoreCase(name, "update") || EqualsIgnoreCase(name, "updates")) {
-            out.is_update = true;
+        const bool is_base = EqualsIgnoreCase(name, "base");
+        if (is_base || EqualsIgnoreCase(name, "update") || EqualsIgnoreCase(name, "updates")) {
+            out.is_update = !is_base;
+            const std::filesystem::path up = dir.parent_path();
+            dir = up == dir ? dir : up;
+            break;
         }
         const std::filesystem::path up = dir.parent_path();
         if (up == dir) {

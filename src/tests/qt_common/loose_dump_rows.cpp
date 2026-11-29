@@ -77,3 +77,26 @@ TEST_CASE("An update row hides only behind a base row of the same game", "[qt_co
     // A different game's base row hides nothing here.
     CHECK(LooseDumpRowVisible(update, {std::string("/games/PPP")}));
 }
+
+TEST_CASE("Hexadecimal game folder names stay inside the walk", "[qt_common]") {
+    // /games/AAA/base and /games/BEEF/updates/... are different games: an
+    // explicit base/update(s) marker ends the walk at the game folder.
+    const auto hex_base = PlaceLooseDump(fs::path("/games/AAA/base/exefs/main"));
+    CHECK(!hex_base.is_update && hex_base.game_dir == fs::path("/games/AAA"));
+
+    const auto hex_update = PlaceLooseDump(fs::path("/games/BEEF/updates/458752/exefs/main"));
+    CHECK(hex_update.is_update && hex_update.game_dir == fs::path("/games/BEEF"));
+
+    // The unrelated base must not suppress this game's update row...
+    CHECK(LooseDumpRowVisible(hex_update, {LooseDumpGameDirKey(hex_base.game_dir)}));
+    // ...while its own base still does.
+    CHECK_FALSE(LooseDumpRowVisible(hex_update, {LooseDumpGameDirKey(hex_update.game_dir)}));
+
+    // A title-id-named game folder with an explicit marker keeps its folder.
+    const auto tid = PlaceLooseDump(fs::path("/games/01007EF00011E000/base/exefs/main"));
+    CHECK(!tid.is_update && tid.game_dir == fs::path("/games/01007EF00011E000"));
+
+    // Without an explicit marker a bare hex level still reads as a version folder.
+    const auto version_only = PlaceLooseDump(fs::path("/games/DKB/458752/exefs/main"));
+    CHECK(!version_only.is_update && version_only.game_dir == fs::path("/games/DKB"));
+}
