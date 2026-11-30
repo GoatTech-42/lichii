@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // SPDX-License-Identifier: GPL-2.0-or-later
 
-#include <algorithm>
-
 #include <QCursor>
 #include <QKeyEvent>
 #include <QScreen>
+
+#include <algorithm>
 
 #include "common/logging.h"
 #include "common/settings.h"
