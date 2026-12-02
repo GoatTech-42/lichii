@@ -114,3 +114,28 @@ TEST_CASE("Hexadecimal game folder names stay inside the walk", "[qt_common]") {
     CHECK((root_update.is_update && root_update.game_dir == fs::path("/games")));
     CHECK(LooseDumpRowVisible(root_update, {LooseDumpGameDirKey(beef_base.game_dir)}));
 }
+
+TEST_CASE("Non-ASCII game folders place and key as UTF-8", "[qt_common]") {
+    // Built from UTF-8 literals so the case holds on Windows, where path::string() is the
+    // ANSI code page and would not round-trip these names.
+    const fs::path game(u8"/games/\u30bc\u30eb\u30c0 caf\u00e9");
+    const auto update = PlaceLooseDump(game / u8"updates" / u8"458752" / u8"exefs" / u8"main");
+    CHECK(update.is_update);
+    CHECK((update.game_dir == game));
+
+    const auto base = PlaceLooseDump(game / u8"base" / u8"exefs" / u8"main");
+    CHECK_FALSE(base.is_update);
+    CHECK((base.game_dir == game));
+
+    const std::string key = LooseDumpGameDirKey(update.game_dir);
+    CHECK((key == LooseDumpGameDirKey(base.game_dir)));
+    CHECK((key == "/games/\xe3\x82\xbc\xe3\x83\xab\xe3\x83\x80 caf\xc3\xa9"));
+
+    // A non-ASCII storage-level folder name must not be mistaken for a marker.
+    const auto odd = PlaceLooseDump(game / u8"Updat\u00e9s" / u8"exefs" / u8"main");
+    CHECK_FALSE(odd.is_update);
+
+    const std::set<std::string> bases{key};
+    CHECK_FALSE(LooseDumpRowVisible(update, bases));
+    CHECK(LooseDumpRowVisible(base, bases));
+}
