@@ -139,3 +139,20 @@ TEST_CASE("Non-ASCII game folders place and key as UTF-8", "[qt_common]") {
     CHECK_FALSE(LooseDumpRowVisible(update, bases));
     CHECK(LooseDumpRowVisible(base, bases));
 }
+
+TEST_CASE("Layouts outside the PackDump shape are not folded", "[qt_common]") {
+    // updates nested inside base/ keys to <game>/base, not <game>, so it never hides behind
+    // the base row: a duplicate row at worst, never a hidden one.
+    const auto nested = PlaceLooseDump(fs::path("/games/DKB/base/updates/123/exefs/main"));
+    CHECK(nested.is_update);
+    CHECK((nested.game_dir == fs::path("/games/DKB/base")));
+    const auto base = PlaceLooseDump(fs::path("/games/DKB/base/exefs/main"));
+    const std::set<std::string> bases{LooseDumpGameDirKey(base.game_dir)};
+    CHECK(LooseDumpRowVisible(nested, bases));
+
+    // An extra program1/ level under an update is not a storage level, so the row is not an
+    // update row and is always listed.
+    const auto multi = PlaceLooseDump(fs::path("/games/DKB/updates/123/program1/exefs/main"));
+    CHECK_FALSE(multi.is_update);
+    CHECK(LooseDumpRowVisible(multi, bases));
+}

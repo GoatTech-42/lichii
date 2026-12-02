@@ -19,6 +19,10 @@ struct LooseDumpPlacement {
 // base, update, updates, or a title-id-looking hex name (case-insensitive).
 bool IsLooseDumpStorageLevel(const std::string& name);
 
+// Supported layouts are the PackDump ones: a game folder holding sibling base/ and updates/
+// (or update/) folders, with each update in updates/<title id>/. Layouts outside that, such
+// as updates nested inside base/ or extra program1/-style folders under an update, are not
+// folded: their rows stay as they are, so the worst case is a second row, never a hidden one.
 // Analyze a loose dump's `main` path (<game>/exefs/main, <game>/base/exefs/main,
 // <game>/updates/<title id>/exefs/main, or the same without the exefs level).
 LooseDumpPlacement PlaceLooseDump(const std::filesystem::path& main_file);
