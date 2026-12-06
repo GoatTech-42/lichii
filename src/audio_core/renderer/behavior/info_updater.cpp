@@ -673,7 +673,7 @@ Result InfoUpdater::UpdateSplitterInfo(SplitterContext& splitter_context) {
     if (!Fits(in_header->splitter_size, 0)) {
         return Service::Audio::ResultInvalidUpdateInfo;
     }
-    if (!splitter_context.Update(input)) {
+    if (!splitter_context.Update(input, in_header->splitter_size)) {
         return Service::Audio::ResultInvalidUpdateInfo;
     }
 
