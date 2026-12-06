@@ -18,10 +18,13 @@
 #include <utility>
 #include <vector>
 
+#include <boost/container/small_vector.hpp>
+
 #include "common/thread_worker.h"
 #include "shader_recompiler/shader_info.h"
-#include "video_core/evicted_pointer_slots.h"
+#include "video_core/buffer_cache/command_arena.h"
 #include "video_core/engines/maxwell_3d.h"
+#include "video_core/evicted_pointer_slots.h"
 #include "video_core/renderer_vulkan/fixed_pipeline_state.h"
 #include "video_core/renderer_vulkan/pipeline_build.h"
 #include "video_core/renderer_vulkan/pipeline_helper.h"
@@ -100,6 +103,7 @@ struct MeshEmulationSetup {
     u32 primitive_vertices{3};  ///< vertices per primitive: 1 points, 2 lines, 3 triangles
     /// Generic location carrying the mesh program's PrimitiveId to the pixel program, ~0 if none
     u32 primitive_id_location{~0U};
+    bool primitive_id_base{};
     // With a task program (stage 0, the mesh program at mesh_stage): its payload buffer and the
     // distribution pass's offsets and arguments (Shader::RuntimeInfo), and that pass's shader.
     bool has_task{};
@@ -139,6 +143,7 @@ public:
         const Device& device, DescriptorPool& descriptor_pool,
         GuestDescriptorQueue& guest_descriptor_queue,
         DescriptorBufferRing& descriptor_buffer_ring, const PipelineBuildQueue& build_queue,
+        Common::ThreadWorker* fragment_workers,
         PipelineStatistics* pipeline_statistics, RenderPassCache& render_pass_cache,
         const GraphicsPipelineCacheKey& key, std::array<std::vector<u32>, NUM_STAGES> stages,
         const std::array<const Shader::Info*, NUM_STAGES>& infos,
@@ -150,6 +155,8 @@ public:
     static std::pair<u64, u64> TakeTextureMemoCounts() noexcept;
 
     bool HasDynamicVertexInput() const noexcept { return key.state.dynamic_vertex_input; }
+    /// EDEN_NX2_VERTEX_BIND_CHECK: has the arena check the vertex buffers this draw reads.
+    void CheckVertexReads() const;
     u64 DynamicAttributeTypes() const noexcept { return key.state.attribute_types; }
     const std::array<u64, 6>& ShaderHashes() const noexcept {
         return key.unique_hashes;
@@ -230,30 +237,20 @@ public:
         return mesh_emulation ? &*mesh_emulation : nullptr;
     }
 
-    /// The emulation's output buffer and workgroup count for the next Configure.
-    void SetMeshEmulationOutput(VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size,
-                                u32 groups) noexcept {
-        mesh_output_buffer = buffer;
-        mesh_output_offset = offset;
-        mesh_output_size = size;
-        mesh_groups = groups;
+    struct MeshEmulationChunk {
+        VkDescriptorBufferInfo output{};
+        std::array<VkDescriptorBufferInfo, 4> task_buffers{};
+        u32 first_group{};
+        u32 groups{};
+    };
+
+    using MeshEmulationChunks = boost::container::small_vector<MeshEmulationChunk, 1>;
+
+    void SetMeshEmulationChunks(MeshEmulationChunks chunks) {
+        mesh_chunks = std::move(chunks);
     }
 
-    struct MeshEmulationBuffer {
-        VkBuffer buffer{};
-        VkDeviceSize offset{};
-        VkDeviceSize size{};
-    };
-    /// With a task program: the task payload, offset and argument buffers, the arena counter,
-    /// and the words of the output arena (the draw's group count is the task's).
-    void SetMeshEmulationTaskBuffers(const MeshEmulationBuffer& payload,
-                                     const MeshEmulationBuffer& offsets,
-                                     const MeshEmulationBuffer& args,
-                                     const MeshEmulationBuffer& counter,
-                                     u32 capacity_words) noexcept {
-        mesh_task_buffers = {payload, offsets, args, counter};
-        mesh_capacity = capacity_words;
-    }
+    void RecordMeshEmulationDraw();
 
     [[nodiscard]] bool MeshEmulationHasTask() const noexcept {
         return mesh_emulation && mesh_emulation->has_task;
@@ -282,6 +279,35 @@ public:
     };
 
     void RecordPreparedBinding(const PreparedBinding& binding);
+
+    /// EDEN_NX2_RENDER_UNLEND: the back's half of an unlent draw, by value.
+    struct BackHalf {
+        /// Not value-initialized: the small vectors' inline storage stays untouched.
+        BackHalf() {}
+
+        /// Texture and image handles as read from memory, in descriptor order.
+        boost::container::small_vector<u32, 32> handles;
+        /// Buffer descriptor entries, stage by stage.
+        boost::container::small_vector<DescriptorUpdateEntry, 32> entries;
+        std::array<u16, NUM_STAGES> stage_entries{};
+        /// The buffer commands, played on GPURender as the draw's stamp.
+        VideoCommon::CommandArena commands;
+        u64 stamp{};
+    };
+    /// Per stage, the constant buffers the back reads handles and storage buffer descriptors
+    /// from (all of them where a handle is computed at draw time).
+    [[nodiscard]] const std::array<u32, NUM_STAGES>& HandleConstBuffers() const noexcept {
+        return handle_cbufs;
+    }
+    /// Whether the pipeline's draws can go unlent: built, no texture or image buffers. Task and
+    /// mesh pipelines need EDEN_NX2_RENDER_UNLEND_MESH and native mesh shaders (the rasterizer).
+    [[nodiscard]] bool CanUnlend() const noexcept {
+        return !unlend_texel_buffers && IsBuilt() && !Failed();
+    }
+    /// The back: the buffer bindings and the handle values, from the engine set by SetEngine.
+    void ConfigureBack(bool is_indexed, BackHalf& half, GuestDescriptorQueue& capture);
+    /// GPURender: the images, the descriptors and the binding, from `view`.
+    bool ConfigureRender(const BackHalf& half, const Tegra::Engines::Maxwell3D& view);
 
     bool Configure(bool is_indexed, std::optional<PreparedBinding>* deferred = nullptr) {
         return configure_func(this, is_indexed, deferred);
@@ -448,7 +474,7 @@ private:
 
     void RecordBinding(const PreparedBinding& binding, const DescriptorUpdateEntry* descriptor_data);
 
-    void MakePipeline(VkRenderPass render_pass);
+    void MakePipeline(VkRenderPass render_pass, Common::ThreadWorker* fragment_workers);
 
     void Validate();
 
@@ -465,6 +491,9 @@ private:
     DescriptorBufferRing& descriptor_buffer_ring;
 
     bool (*configure_func)(GraphicsPipeline*, bool, std::optional<PreparedBinding>*){};
+    std::array<bool, NUM_STAGES> stages_present{};
+    bool unlend_texel_buffers{};
+    bool unlend_images{};
 
     std::vector<GraphicsPipelineCacheKey> transition_keys;
     std::vector<GraphicsPipeline*> transitions;
@@ -477,6 +506,7 @@ private:
     std::array<std::vector<u8>, NUM_STAGES> kept_spirv; ///< zstd, after the build
 
     std::array<Shader::Info, NUM_STAGES> stage_infos;
+    std::array<u32, NUM_STAGES> handle_cbufs{};
     std::array<u32, 5> enabled_uniform_buffer_masks{};
     VideoCommon::UniformBufferSizes uniform_buffer_sizes{};
     u32 num_descriptor_entries{};
@@ -486,6 +516,10 @@ private:
     bool fragment_has_color0_output{};
     bool on_far_plane{};
     u32 color_output_mask{};
+    /// Generic attributes the vertex stage loads, and with static vertex input the vertex
+    /// buffers they read.
+    u32 vertex_generic_loads{};
+    u32 static_vertex_reads{};
     bool writes_storage{};
     /// Every texture is sampled with a handle read from a constant buffer: ConfigureImpl can
     /// resolve them from texture_memo.
@@ -535,6 +569,7 @@ private:
     DescriptorAllocator descriptor_allocator;
     VkPipelineLayout pipeline_layout{}; ///< Owned by the PipelineLayoutCache
     vk::DescriptorUpdateTemplate descriptor_update_template;
+    std::array<vk::Pipeline, 4> linked_libraries;
     vk::Pipeline pipeline;
 
     DescriptorBufferLayout descriptor_buffer_layout;
@@ -551,22 +586,20 @@ private:
     std::optional<MeshEmulationSetup> mesh_emulation;
     vk::ShaderModule mesh_vertex_module;
     vk::Pipeline mesh_compute_pipeline;
-    VkDescriptorSet mesh_descriptor_set{}; ///< shared by the dispatch and the draw it feeds
-    VkBuffer mesh_output_buffer{};
-    VkDeviceSize mesh_output_offset{};
-    VkDeviceSize mesh_output_size{};
-    u32 mesh_groups{};
-    // With a task program: its compute pipeline, the distribution pass between it and the mesh
-    // dispatch, and the per-draw buffers (payload, offsets, arguments, arena counter).
+    MeshEmulationChunks mesh_chunks;
+    struct MeshEmulationDraw {
+        VkDescriptorSet descriptor_set;
+        VkDescriptorBufferInfo args;
+        u32 vertices;
+        u32 primitive_base;
+    };
+    boost::container::small_vector<MeshEmulationDraw, 1> mesh_draws;
     vk::Pipeline task_compute_pipeline;
     vk::ShaderModule distribution_module;
     vk::DescriptorSetLayout distribution_set_layout;
     vk::PipelineLayout distribution_layout;
     vk::Pipeline distribution_pipeline;
     DescriptorAllocator distribution_allocator;
-    std::array<MeshEmulationBuffer, 4> mesh_task_buffers{};
-    u32 mesh_capacity{};
-
     std::optional<PipelineBuild> build;
 };
 

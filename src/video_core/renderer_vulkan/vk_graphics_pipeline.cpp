@@ -22,8 +22,10 @@
 
 #include "common/bit_field.h"
 #include "common/zstd_compression.h"
+#include "video_core/renderer_vulkan/fast_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/maxwell_to_vk.h"
 #include "video_core/renderer_vulkan/pipeline_statistics.h"
+#include "video_core/renderer_vulkan/vertex_bind_tracker.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_frame_dump.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
@@ -54,9 +56,14 @@
 
 namespace Vulkan {
 namespace {
+
 using boost::container::small_vector;
 using boost::container::static_vector;
 using Shader::ImageBufferDescriptor;
+using Shader::Backend::SPIRV::MESH_EMULATION_BASE_OFFSET;
+using Shader::Backend::SPIRV::MESH_EMULATION_DRAW_ARGS_OFFSET;
+using Shader::Backend::SPIRV::MESH_EMULATION_RENDER_AREA_OFFSET;
+using Shader::Backend::SPIRV::MeshEmulationDistributionConstants;
 using Shader::Backend::SPIRV::RENDERAREA_LAYOUT_OFFSET;
 using Shader::Backend::SPIRV::RESCALING_LAYOUT_DOWN_FACTOR_OFFSET;
 using Shader::Backend::SPIRV::RESCALING_LAYOUT_WORDS_OFFSET;
@@ -388,6 +395,7 @@ GraphicsPipeline::GraphicsPipeline(
     const Device& device_, DescriptorPool& descriptor_pool,
     GuestDescriptorQueue& guest_descriptor_queue_, DescriptorBufferRing& descriptor_buffer_ring_,
     const PipelineBuildQueue& build_queue,
+    Common::ThreadWorker* fragment_workers,
     PipelineStatistics* pipeline_statistics, RenderPassCache& render_pass_cache,
     const GraphicsPipelineCacheKey& key_, std::array<std::vector<u32>, NUM_STAGES> stages,
     const std::array<const Shader::Info*, NUM_STAGES>& infos,
@@ -416,8 +424,42 @@ GraphicsPipeline::GraphicsPipeline(
         num_image_elements += Shader::NumDescriptors(info->texture_descriptors);
         num_image_elements += Shader::NumDescriptors(info->image_descriptors);
         num_descriptor_entries += NumDescriptorEntries(*info);
+        u32& handles = handle_cbufs[stage];
+        const auto add = [&handles](const auto& descriptors) {
+            for (const auto& desc : descriptors) {
+                if constexpr (requires { desc.handle_program; }) {
+                    if (desc.handle_program != ~0U) {
+                        handles = ~0U;
+                    }
+                }
+                if constexpr (requires { desc.secondary_cbuf_index; }) {
+                    if (desc.has_secondary) {
+                        handles |=
+                            desc.secondary_cbuf_index < 32 ? 1U << desc.secondary_cbuf_index : ~0U;
+                    }
+                }
+                handles |= desc.cbuf_index < 32 ? 1U << desc.cbuf_index : ~0U;
+            }
+        };
+        add(info->storage_buffers_descriptors);
+        add(info->texture_buffer_descriptors);
+        add(info->image_buffer_descriptors);
+        add(info->texture_descriptors);
+        add(info->image_descriptors);
     }
     fragment_has_color0_output = stage_infos[NUM_STAGES - 1].stores_frag_color[0];
+    if (!IsMeshPipeline() && !mesh_emulation) {
+        for (size_t index = 0; index < Maxwell::NumVertexAttributes; ++index) {
+            if (!stage_infos[0].loads.Generic(index)) {
+                continue;
+            }
+            vertex_generic_loads |= 1U << index;
+            const auto& attribute = key.state.attributes[index];
+            if (!key.state.dynamic_vertex_input && attribute.enabled) {
+                static_vertex_reads |= 1U << attribute.buffer;
+            }
+        }
+    }
     on_far_plane = infos[0] && infos[0]->position_on_far_plane && !infos[1] && !infos[2] &&
                    !infos[3] && key.state.extended_dynamic_state_2 != 0;
     // The guest leaves render target components the fragment shader doesn't output untouched,
@@ -531,7 +573,6 @@ GraphicsPipeline::GraphicsPipeline(
     // After every stage's descriptors: the output buffer, then with a task program its payload,
     // offset and map buffers.
     const u32 emulation_buffers{mesh_emulation ? (mesh_emulation->has_task ? 4U : 1U) : 0U};
-    num_descriptor_entries += emulation_buffers;
     PipelineLayoutCache& layouts{descriptor_pool.LayoutCache()};
     const PipelineLayoutCache::Entry* layout{
         &builder.GetLayouts(layouts, uses_push_descriptor, uses_descriptor_buffer)};
@@ -637,7 +678,7 @@ GraphicsPipeline::GraphicsPipeline(
         }
         VideoCore::ShaderNotify& notify;
     };
-    auto func{[this, &render_pass_cache, pipeline_statistics,
+    auto func{[this, &render_pass_cache, pipeline_statistics, fragment_workers,
                 complete = shader_notify ? std::make_shared<CompleteOnRelease>(*shader_notify)
                                          : nullptr,
                 emit_stages = std::move(emit_stages)] {
@@ -655,7 +696,7 @@ GraphicsPipeline::GraphicsPipeline(
             }
             const VkRenderPass render_pass{render_pass_cache.Get(MakeRenderPassKey(key.state, device))};
             Validate();
-            MakePipeline(render_pass);
+            MakePipeline(render_pass, fragment_workers);
         } catch (const Shader::Exception& exception) {
             LOG_ERROR(Render_Vulkan, "Graphics pipeline {:016x}: {}", key.Hash(), exception.what());
             throw;
@@ -702,7 +743,208 @@ GraphicsPipeline::GraphicsPipeline(
         present_stages[stage] = infos[stage] != nullptr;
     }
     configure_func = ConfigureFunc(present_stages, stage_infos);
+    stages_present = present_stages;
+    for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+        const Shader::Info& info{stage_infos[stage]};
+        unlend_texel_buffers |=
+            !info.texture_buffer_descriptors.empty() || !info.image_buffer_descriptors.empty();
+        unlend_images |= !info.image_descriptors.empty();
+    }
     build.emplace(build_queue, std::move(func), std::move(emit));
+}
+
+void GraphicsPipeline::ConfigureBack(bool is_indexed, BackHalf& half,
+                                     GuestDescriptorQueue& capture) {
+    namespace Profile = VideoCommon::Nx2Profile;
+    buffer_cache.SetUniformBuffersState(enabled_uniform_buffer_masks, &uniform_buffer_sizes);
+    {
+        Profile::Scope scope{Profile::Zone::ReadHandles};
+        for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+            if (!stages_present[stage]) {
+                continue;
+            }
+            const Shader::Info& info{stage_infos[stage]};
+            buffer_cache.UnbindGraphicsStorageBuffers(stage);
+            size_t ssbo_index{};
+            for (const auto& desc : info.storage_buffers_descriptors) {
+                ASSERT(desc.count == 1);
+                buffer_cache.BindGraphicsStorageBuffer(stage, ssbo_index, desc.cbuf_index,
+                                                       desc.cbuf_offset, desc.is_written,
+                                                       desc.indirect_offset);
+                ++ssbo_index;
+            }
+            const auto& cbufs{maxwell3d->state.shader_stages[stage].const_buffers};
+            const auto cbuf_address{[&cbufs](u32 cbuf) -> GPUVAddr {
+                return cbuf < cbufs.size() && cbufs[cbuf].enabled ? cbufs[cbuf].address
+                                                                  : GPUVAddr{};
+            }};
+            const auto read_raw{[&](const auto& desc, u32 index) -> u32 {
+                if (desc.handle_program != ~0U) {
+                    return VideoCommon::EvaluateTextureHandle(
+                        info, desc.handle_program, *gpu_memory, cbuf_address,
+                        device.GetStorageBufferAlignment(), index);
+                }
+                ASSERT(cbufs[desc.cbuf_index].enabled);
+                const GPUVAddr addr{cbufs[desc.cbuf_index].address + desc.cbuf_offset +
+                                    (index << desc.size_shift)};
+                if constexpr (std::is_same_v<decltype(desc), const Shader::TextureDescriptor&>) {
+                    if (desc.has_secondary) {
+                        ASSERT(cbufs[desc.secondary_cbuf_index].enabled);
+                        const GPUVAddr separate_addr{cbufs[desc.secondary_cbuf_index].address +
+                                                     desc.secondary_cbuf_offset};
+                        return (gpu_memory->Read<u32>(addr) << desc.shift_left) |
+                               (gpu_memory->Read<u32>(separate_addr) << desc.secondary_shift_left);
+                    }
+                }
+                return gpu_memory->Read<u32>(addr);
+            }};
+            for (const auto& desc : info.texture_descriptors) {
+                if (desc.count > 1 && desc.handle_program != ~0U) {
+                    VideoCommon::EvaluateTextureHandles(
+                        info, desc.handle_program, *gpu_memory, cbuf_address,
+                        device.GetStorageBufferAlignment(), desc.count,
+                        [&](u32, u32 raw) { half.handles.push_back(raw); });
+                    continue;
+                }
+                for (u32 index = 0; index < desc.count; ++index) {
+                    half.handles.push_back(VideoCommon::HandleIsStoragePointer(info, desc, index)
+                                               ? 0
+                                               : read_raw(desc, index));
+                }
+            }
+            for (const auto& desc : info.image_descriptors) {
+                for (u32 index = 0; index < desc.count; ++index) {
+                    half.handles.push_back(read_raw(desc, index));
+                }
+            }
+        }
+    }
+    for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+        if (stages_present[stage]) {
+            buffer_cache.UnbindGraphicsTextureBuffers(stage);
+        }
+    }
+    {
+        Profile::Scope scope{Profile::Zone::UpdateBuffers};
+        const BufferArena::SideScope side;
+        buffer_cache.UpdateGraphicsBuffers(is_indexed);
+        buffer_cache.BindHostGeometryBuffers(is_indexed);
+    }
+    capture.BeginCapture(uses_descriptor_buffer);
+    GuestDescriptorQueue* const queue = buffer_cache.runtime.SwapDescriptorQueue(&capture);
+    for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+        if (!stages_present[stage]) {
+            continue;
+        }
+        Profile::Scope scope{Profile::Zone::BindStageBuffers};
+        const BufferArena::SideScope side;
+        const size_t first = capture.UpdateCount();
+        buffer_cache.BindHostStageBuffers(stage);
+        half.stage_entries[stage] = static_cast<u16>(capture.UpdateCount() - first);
+    }
+    buffer_cache.runtime.SwapDescriptorQueue(queue);
+    half.entries.assign(capture.UpdateData(), capture.UpdateData() + capture.UpdateCount());
+    if (buffer_cache.any_buffer_uploaded) {
+        buffer_cache.runtime.PostCopyBarrier();
+        buffer_cache.any_buffer_uploaded = false;
+    }
+}
+
+bool GraphicsPipeline::ConfigureRender(const BackHalf& half,
+                                       const Tegra::Engines::Maxwell3D& view) {
+    namespace Profile = VideoCommon::Nx2Profile;
+    boost::container::small_vector<VideoCommon::ImageViewInOut, 160> views;
+    boost::container::small_vector<VideoCommon::SamplerId, 96> samplers;
+    views.reserve(num_image_elements);
+    samplers.reserve(num_textures);
+    {
+        Profile::Scope scope{Profile::Zone::SyncDescriptors};
+        texture_cache.SynchronizeDescriptors(false);
+    }
+    const auto& regs{view.regs};
+    const bool via_header_index{regs.sampler_binding == Maxwell::SamplerBinding::ViaHeaderBinding};
+    const u32* handle{half.handles.data()};
+    for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+        if (!stages_present[stage]) {
+            continue;
+        }
+        const Shader::Info& info{stage_infos[stage]};
+        for (const auto& desc : info.texture_descriptors) {
+            const bool table = desc.count > 1 && desc.handle_program != ~0U;
+            for (u32 index = 0; index < desc.count; ++index, ++handle) {
+                const auto pair{!table && VideoCommon::HandleIsStoragePointer(info, desc, index)
+                                    ? VideoCommon::NULL_TEXTURE_HANDLE
+                                    : TexturePair(*handle, via_header_index)};
+                views.push_back({pair.first});
+                samplers.push_back(texture_cache.GetSamplerId(pair.second, false));
+            }
+        }
+        for (const auto& desc : info.image_descriptors) {
+            for (u32 index = 0; index < desc.count; ++index, ++handle) {
+                views.push_back({
+                    .index = TexturePair(*handle, via_header_index).first,
+                    .blacklist = desc.is_written,
+                    .id = {},
+                });
+            }
+        }
+    }
+    ASSERT(views.size() == num_image_elements);
+    ASSERT(samplers.size() == num_textures);
+    {
+        Profile::Scope scope{Profile::Zone::FillImageViews};
+        texture_cache.FillImageViews(std::span(views.data(), views.size()), false, unlend_images);
+    }
+    const u64 bound_view_serial = texture_cache.ImageViewRemovalSerial();
+    {
+        Profile::Scope scope{Profile::Zone::DescriptorAcquire};
+        guest_descriptor_queue.Acquire(scheduler, num_descriptor_entries, uses_descriptor_buffer);
+    }
+    RescalingPushConstant rescaling;
+    RenderAreaPushConstant render_area;
+    const VideoCommon::SamplerId* samplers_it{samplers.data()};
+    const VideoCommon::ImageViewInOut* views_it{views.data()};
+    const DescriptorUpdateEntry* entries{half.entries.data()};
+    size_t fragment_entry{};
+    for (size_t stage = 0; stage < NUM_STAGES; ++stage) {
+        if (!stages_present[stage]) {
+            continue;
+        }
+        Profile::Scope scope{Profile::Zone::PushDescriptors};
+        guest_descriptor_queue.AddEntries({entries, half.stage_entries[stage]});
+        entries += half.stage_entries[stage];
+        if (stage == 4) {
+            fragment_entry = guest_descriptor_queue.UpdateCount();
+        }
+        const Shader::Info& info{stage_infos[stage]};
+        PushImageDescriptors(texture_cache, guest_descriptor_queue, info, rescaling, samplers_it,
+                             views_it);
+        if (info.uses_render_area) {
+            render_area.uses_render_area = true;
+            const u32 clip_width = regs.surface_clip.width, clip_height = regs.surface_clip.height;
+            const bool clip_set = clip_width != 0 && clip_height != 0;
+            render_area.words = {
+                static_cast<float>(clip_set ? clip_width : u32{regs.rt[0].width}),
+                static_cast<float>(clip_set ? clip_height : u32{regs.rt[0].height})};
+        }
+    }
+    buffer_cache.runtime.Arena().PlayCollected(half.commands, half.stamp);
+    {
+        Profile::Scope scope{Profile::Zone::RenderTargets};
+        texture_cache.UpdateRenderTargets(false);
+        const std::span<const VideoCommon::ImageViewInOut> view_span{views.data(), views.size()};
+        texture_cache.CheckFeedbackLoop(view_span, bound_view_serial);
+        CheckColorFeedbackLoop(view_span, stages_present, fragment_entry);
+        if (scheduler.HasFragmentBarrier() &&
+            (scheduler.RenderPassHasStores() || texture_cache.SamplesRenderTarget(view_span))) {
+            scheduler.RequestOutsideRenderPassOperationContext();
+        }
+    }
+    if (IsBuilt() && (!pipeline || build->Failed())) {
+        return false;
+    }
+    Profile::Scope scope{Profile::Zone::ConfigureDraw};
+    return ConfigureDraw(rescaling, render_area, nullptr);
 }
 
 u64 KeptGraphicsStages::Bytes() const noexcept {
@@ -1036,6 +1278,7 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
         }
         ReportTextureMemo();
     }
+    const u64 bound_view_serial = texture_cache.ImageViewRemovalSerial();
     if (RecordingSampledTextures() || DrawReuseProbeEnabled()) {
         sampled_images.clear();
         size_t view_index{};
@@ -1166,8 +1409,10 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
         scheduler.RequestOutsideRenderPassOperationContext();
     }
 
+    const u64 geometry_tick = scheduler.CurrentTick();
     {
         Profile::Scope scope{Profile::Zone::UpdateBuffers};
+        const BufferArena::SideScope side;
         buffer_cache.UpdateGraphicsBuffers(is_indexed);
         buffer_cache.BindHostGeometryBuffers(is_indexed);
     }
@@ -1185,6 +1430,7 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
     const auto prepare_stage{[&](size_t stage) LAMBDA_FORCEINLINE {
         {
             Profile::Scope scope{Profile::Zone::BindStageBuffers};
+            const BufferArena::SideScope side;
             buffer_cache.BindHostStageBuffers(stage);
         }
         {
@@ -1229,22 +1475,6 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
         kept_scale_epoch = texture_cache.ScaleEpoch();
         kept_images_valid = true;
     }
-    if (mesh_emulation) {
-        if (!mesh_output_buffer) {
-            return false;
-        }
-        guest_descriptor_queue.AddBuffer(mesh_output_buffer, mesh_output_offset, mesh_output_size);
-        if (mesh_emulation->has_task) {
-            for (size_t index = 0; index < 3; ++index) { // payload, offsets, arguments
-                const MeshEmulationBuffer& task_buffer{mesh_task_buffers[index]};
-                if (!task_buffer.buffer) {
-                    return false;
-                }
-                guest_descriptor_queue.AddBuffer(task_buffer.buffer, task_buffer.offset,
-                                                 task_buffer.size);
-            }
-        }
-    }
     if (buffer_cache.any_buffer_uploaded) {
         buffer_cache.runtime.PostCopyBarrier();
         buffer_cache.any_buffer_uploaded = false;
@@ -1253,7 +1483,7 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
         Profile::Scope scope{Profile::Zone::RenderTargets};
         texture_cache.UpdateRenderTargets(false);
         const std::span<const VideoCommon::ImageViewInOut> view_span{views.data(), views.size()};
-        texture_cache.CheckFeedbackLoop(view_span);
+        texture_cache.CheckFeedbackLoop(view_span, bound_view_serial);
         CheckColorFeedbackLoop(view_span, Spec::enabled_stages, fragment_entry);
         if (scheduler.HasFragmentBarrier() &&
             (scheduler.RenderPassHasStores() || texture_cache.SamplesRenderTarget(view_span))) {
@@ -1263,8 +1493,46 @@ bool GraphicsPipeline::ConfigureImpl(bool is_indexed, std::optional<PreparedBind
     if (IsBuilt() && (!pipeline || build->Failed())) {
         return false;
     }
+    if (scheduler.CurrentTick() != geometry_tick) {
+        const BufferArena::SideScope side;
+        buffer_cache.BindHostGeometryBuffers(is_indexed);
+        if (buffer_cache.any_buffer_uploaded) {
+            buffer_cache.runtime.PostCopyBarrier();
+            buffer_cache.any_buffer_uploaded = false;
+        }
+    }
     Profile::Scope scope{Profile::Zone::ConfigureDraw};
     return ConfigureDraw(rescaling, render_area, deferred);
+}
+
+void GraphicsPipeline::CheckVertexReads() const {
+    const auto& regs{maxwell3d->regs};
+    u32 reads{static_vertex_reads};
+    if (key.state.dynamic_vertex_input) {
+        const u32 max_attributes = device.GetMaxVertexInputAttributes();
+        const u32 loads = max_attributes >= Maxwell::NumVertexAttributes
+                              ? vertex_generic_loads
+                              : vertex_generic_loads & ((1U << max_attributes) - 1);
+        reads = VertexBuffersRead(regs.vertex_attrib_format, loads,
+                                  static_cast<u32>((std::min)(
+                                      Maxwell::NumVertexArrays,
+                                      static_cast<size_t>(device.GetMaxVertexInputBindings()))));
+    }
+    if (reads == 0) {
+        return;
+    }
+    u32 disabled{};
+    for (size_t index = 0; index < Maxwell::NumVertexArrays; ++index) {
+        disabled |= (regs.vertex_streams[index].enable == 0 ? 1U : 0U) << index;
+    }
+    buffer_cache.runtime.Arena().CheckVertexReads({
+        .pipeline = key.Hash(),
+        .vertex = key.unique_hashes[1],
+        .fragment = key.unique_hashes[5],
+        .reads = reads,
+        .enabled = buffer_cache.EnabledVertexBuffersMask(),
+        .disabled = disabled,
+    });
 }
 
 bool GraphicsPipeline::DeltaImagesChange() const noexcept {
@@ -1311,6 +1579,7 @@ bool GraphicsPipeline::ComputedHandlesChanged() const {
 
 bool GraphicsPipeline::ConfigureDelta(bool is_indexed, std::optional<PreparedBinding>* deferred) {
     namespace Profile = VideoCommon::Nx2Profile;
+    const u64 bound_view_serial = texture_cache.ImageViewRemovalSerial();
     // ConfigureImpl without reading handles and resolving image views, samplers and texture
     // buffers: the buffers are resolved, synchronized and bound as it does.
     buffer_cache.SetUniformBuffersState(enabled_uniform_buffer_masks, &uniform_buffer_sizes);
@@ -1331,8 +1600,10 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed, std::optional<PreparedBin
             }
         }
     }
+    const u64 geometry_tick = scheduler.CurrentTick();
     {
         Profile::Scope scope{Profile::Zone::UpdateBuffers};
+        const BufferArena::SideScope side;
         buffer_cache.UpdateGraphicsBuffers(is_indexed);
         buffer_cache.BindHostGeometryBuffers(is_indexed);
     }
@@ -1368,6 +1639,7 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed, std::optional<PreparedBin
         }
         {
             Profile::Scope scope{Profile::Zone::BindStageBuffers};
+            const BufferArena::SideScope side;
             buffer_cache.BindHostStageBuffers(stage);
         }
         if (stage == 4) {
@@ -1428,7 +1700,7 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed, std::optional<PreparedBin
         Profile::Scope scope{Profile::Zone::RenderTargets};
         texture_cache.UpdateRenderTargets(false);
         const std::span<const VideoCommon::ImageViewInOut> view_span{delta_views};
-        texture_cache.CheckFeedbackLoop(view_span);
+        texture_cache.CheckFeedbackLoop(view_span, bound_view_serial);
         CheckColorFeedbackLoop(view_span, configured_stages, fragment_entry);
         if (scheduler.HasFragmentBarrier() &&
             (scheduler.RenderPassHasStores() || texture_cache.SamplesRenderTarget(view_span))) {
@@ -1437,6 +1709,14 @@ bool GraphicsPipeline::ConfigureDelta(bool is_indexed, std::optional<PreparedBin
     }
     if (IsBuilt() && (!pipeline || build->Failed())) {
         return false;
+    }
+    if (scheduler.CurrentTick() != geometry_tick) {
+        const BufferArena::SideScope side;
+        buffer_cache.BindHostGeometryBuffers(is_indexed);
+        if (buffer_cache.any_buffer_uploaded) {
+            buffer_cache.runtime.PostCopyBarrier();
+            buffer_cache.any_buffer_uploaded = false;
+        }
     }
     Profile::Scope scope{Profile::Zone::ConfigureDraw};
     return ConfigureDraw(rescaling, render_area, deferred);
@@ -1511,6 +1791,10 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
     if (guest_descriptor_queue.HasRejectedTexelBuffer()) {
         return false;
     }
+    if (const Framebuffer* const framebuffer = texture_cache.GetFramebuffer();
+        framebuffer && framebuffer->MissesAttachment()) {
+        return false;
+    }
     if (guest_descriptor_queue.UpdateCount() != num_descriptor_entries) {
         LOG_CRITICAL(Render_Vulkan, "Graphics descriptor count mismatch: expected {}, got {}",
                      num_descriptor_entries, guest_descriptor_queue.UpdateCount());
@@ -1559,23 +1843,17 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
                 build->Wait(!worker_only_build);
             });
         }
-        scheduler.Record([this, descriptor_data, groups = mesh_groups, capacity = mesh_capacity,
-                          task_buffers = mesh_task_buffers,
+        scheduler.Record([this, descriptor_data, chunks = std::move(mesh_chunks),
                           rescaling_data = rescaling.Data(), is_rescaling = texture_cache.IsRescaling(),
                           uses_render_area = render_area.uses_render_area,
                           render_area_data = render_area.words](vk::CommandBuffer cmdbuf) {
-            mesh_descriptor_set = VK_NULL_HANDLE;
+            mesh_draws.clear();
             const bool has_task{mesh_emulation->has_task};
-            if (!pipeline || !mesh_compute_pipeline || build->Failed() || groups == 0 ||
+            if (!pipeline || !mesh_compute_pipeline || build->Failed() || chunks.empty() ||
                 (has_task && (!task_compute_pipeline || !distribution_pipeline))) {
                 return;
             }
-            const VkDescriptorSet descriptor_set{descriptor_allocator.Commit()};
-            device.GetLogical().UpdateDescriptorSet(descriptor_set, *descriptor_update_template,
-                                                    descriptor_data);
-            mesh_descriptor_set = descriptor_set;
-            // The task and mesh programs read the draw's push constants and descriptors.
-            const auto bind_program_state = [&] {
+            const auto bind_program_state = [&](VkDescriptorSet descriptor_set, u32 first_group) {
                 constexpr VkShaderStageFlags push_stages{VK_SHADER_STAGE_ALL_GRAPHICS |
                                                          VK_SHADER_STAGE_COMPUTE_BIT};
                 cmdbuf.PushConstants(pipeline_layout, push_stages, RESCALING_LAYOUT_WORDS_OFFSET,
@@ -1586,9 +1864,12 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
                                      RESCALING_LAYOUT_DOWN_FACTOR_OFFSET, sizeof(down_factor),
                                      &down_factor);
                 if (uses_render_area) {
-                    cmdbuf.PushConstants(pipeline_layout, push_stages, RENDERAREA_LAYOUT_OFFSET,
+                    cmdbuf.PushConstants(pipeline_layout, push_stages,
+                                         MESH_EMULATION_RENDER_AREA_OFFSET,
                                          sizeof(render_area_data), &render_area_data);
                 }
+                cmdbuf.PushConstants(pipeline_layout, push_stages, MESH_EMULATION_BASE_OFFSET,
+                                     sizeof(first_group), &first_group);
                 cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, pipeline_layout, 0,
                                           descriptor_set, nullptr);
             };
@@ -1610,80 +1891,105 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
                            VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
                            vk::PIPELINE_STAGE_GRAPHICS_COMPUTE_TRANSFER,
                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-            if (!has_task) {
-                cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *mesh_compute_pipeline);
-                bind_program_state();
-                cmdbuf.Dispatch(groups, 1, 1);
+            boost::container::small_vector<DescriptorUpdateEntry, 16> entries;
+            if (num_descriptor_entries != 0) {
+                entries.assign(descriptor_data, descriptor_data + num_descriptor_entries);
+            }
+            entries.resize(num_descriptor_entries + (has_task ? 4 : 1));
+            boost::container::small_vector<VkDescriptorSet, 1> sets;
+            cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE,
+                                has_task ? *task_compute_pipeline : *mesh_compute_pipeline);
+            for (const auto& chunk : chunks) {
+                auto output = entries.begin() + num_descriptor_entries;
+                *output++ = chunk.output;
+                if (has_task) {
+                    std::copy_n(chunk.task_buffers.begin(), 3, output);
+                }
+                const VkDescriptorSet set{descriptor_allocator.Commit()};
+                device.GetLogical().UpdateDescriptorSet(set, *descriptor_update_template,
+                                                        entries.data());
+                sets.push_back(set);
+                bind_program_state(set, chunk.first_group);
+                cmdbuf.Dispatch(chunk.groups, 1, 1);
+                if (!has_task || chunk.first_group == 0) {
+                    mesh_draws.push_back({
+                        .descriptor_set = set,
+                        .args = chunk.task_buffers[2],
+                        .vertices = chunk.groups * MeshEmulationVerticesPerGroup(),
+                        .primitive_base = chunk.first_group * mesh_emulation->max_primitives,
+                    });
+                }
+            }
+            if (has_task) {
                 memory_barrier(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
                                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                               VK_PIPELINE_STAGE_VERTEX_SHADER_BIT);
-                return;
+                               VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+                VkDescriptorBufferInfo args{chunks.front().task_buffers[2]};
+                const auto& last_args = chunks.back().task_buffers[2];
+                args.range = last_args.offset - args.offset + last_args.range;
+                cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *distribution_pipeline);
+                for (const auto& chunk : chunks) {
+                    const VkDescriptorSet set{distribution_allocator.Commit()};
+                    auto buffers = chunk.task_buffers;
+                    buffers[2] = args;
+                    std::array<VkWriteDescriptorSet, 4> writes{};
+                    for (u32 binding = 0; binding < buffers.size(); ++binding) {
+                        writes[binding] = {
+                            .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                            .pNext = nullptr,
+                            .dstSet = set,
+                            .dstBinding = binding,
+                            .dstArrayElement = 0,
+                            .descriptorCount = 1,
+                            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                            .pImageInfo = nullptr,
+                            .pBufferInfo = &buffers[binding],
+                            .pTexelBufferView = nullptr,
+                        };
+                    }
+                    device.GetLogical().UpdateDescriptorSets(writes, {});
+                    const MeshEmulationDistributionConstants constants{
+                        .tasks = chunk.groups,
+                        .payload_words = mesh_emulation->payload_stride,
+                        .capacity_words = static_cast<u32>(chunk.output.range / sizeof(u32)),
+                        .block_words = mesh_emulation->block_words,
+                        .vertices_per_group = MeshEmulationVerticesPerGroup(),
+                        .max_groups = device.GetMaxComputeWorkGroupCount()[0],
+                        .args_base_words = static_cast<u32>(
+                            (chunk.task_buffers[2].offset - args.offset) / sizeof(u32)),
+                    };
+                    cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *distribution_layout,
+                                              0, set, nullptr);
+                    cmdbuf.PushConstants(*distribution_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
+                                         sizeof(constants), &constants);
+                    cmdbuf.Dispatch(1, 1, 1);
+                    memory_barrier(VK_ACCESS_SHADER_WRITE_BIT,
+                                   VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+                                       VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
+                                       VK_ACCESS_HOST_READ_BIT,
+                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                   VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                                       VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT |
+                                       VK_PIPELINE_STAGE_HOST_BIT);
+                }
+                cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *mesh_compute_pipeline);
+                for (size_t i = 0; i < chunks.size(); ++i) {
+                    bind_program_state(sets[i], 0);
+                    const auto& chunk_args = chunks[i].task_buffers[2];
+                    cmdbuf.DispatchIndirect(chunk_args.buffer, chunk_args.offset);
+                }
             }
-            // 1. One task workgroup per draw group writes its payload (mesh workgroup count at
-            //    word 1).
-            cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *task_compute_pipeline);
-            bind_program_state();
-            cmdbuf.Dispatch(groups, 1, 1);
-            memory_barrier(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
-            // 2. Distribution: each task's first mesh workgroup, the draw's place in the output
-            //    arena, and the mesh dispatch and draw arguments.
-            const VkDescriptorSet distribution_set{distribution_allocator.Commit()};
-            std::array<VkDescriptorBufferInfo, 4> buffer_infos{};
-            std::array<VkWriteDescriptorSet, 4> writes{};
-            for (u32 binding = 0; binding < 4; ++binding) {
-                buffer_infos[binding] = {
-                    .buffer = task_buffers[binding].buffer,
-                    .offset = task_buffers[binding].offset,
-                    .range = task_buffers[binding].size,
-                };
-                writes[binding] = {
-                    .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
-                    .pNext = nullptr,
-                    .dstSet = distribution_set,
-                    .dstBinding = binding,
-                    .dstArrayElement = 0,
-                    .descriptorCount = 1,
-                    .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                    .pImageInfo = nullptr,
-                    .pBufferInfo = &buffer_infos[binding],
-                    .pTexelBufferView = nullptr,
-                };
-            }
-            device.GetLogical().UpdateDescriptorSets(writes, {});
-            const Shader::Backend::SPIRV::MeshEmulationDistributionConstants constants{
-                .tasks = groups,
-                .payload_words = mesh_emulation->payload_stride,
-                .capacity_words = capacity,
-                .block_words = mesh_emulation->block_words,
-                .vertices_per_group = MeshEmulationVerticesPerGroup(),
-                .max_groups = device.GetMaxComputeWorkGroupCount()[0],
-            };
-            cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *distribution_pipeline);
-            cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE, *distribution_layout, 0,
-                                      distribution_set, nullptr);
-            cmdbuf.PushConstants(*distribution_layout, VK_SHADER_STAGE_COMPUTE_BIT, 0,
-                                 sizeof(constants), &constants);
-            cmdbuf.Dispatch(1, 1, 1);
-            // The host reads the arena counter once the submission finishes.
             memory_barrier(VK_ACCESS_SHADER_WRITE_BIT,
-                           VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT |
-                               VK_ACCESS_HOST_READ_BIT,
+                           VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
                            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
-                               VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_HOST_BIT);
-            // 3. The mesh workgroups, as many as the tasks asked for (up to the arena's end).
-            cmdbuf.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, *mesh_compute_pipeline);
-            bind_program_state();
-            cmdbuf.DispatchIndirect(task_buffers[2].buffer, task_buffers[2].offset);
-            memory_barrier(VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
-                           VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                           VK_PIPELINE_STAGE_VERTEX_SHADER_BIT);
+                           VK_PIPELINE_STAGE_ALL_GRAPHICS_BIT);
         });
     }
     const u64 render_pass = deferred != nullptr ? scheduler.RenderPassSerial() : 0;
     scheduler.RequestRenderpass(texture_cache.GetFramebuffer());
+    // The render target update above can finish a tick, so the views this draw binds are stamped
+    // for the tick it records in.
+    guest_descriptor_queue.RestampTexelViews(buffer_cache.runtime.Arena().Now());
     const bool can_defer = deferred != nullptr && IsBuilt() && !Failed() && !IsMeshPipeline() &&
                            !writes_storage && scheduler.RenderPassSerial() == render_pass &&
                            scheduler.BoundGraphicsPipeline() == this &&
@@ -1711,6 +2017,30 @@ bool GraphicsPipeline::ConfigureDraw(const RescalingPushConstant& rescaling,
 
 void GraphicsPipeline::RecordPreparedBinding(const PreparedBinding& binding) {
     RecordBinding(binding, binding.descriptors ? binding.descriptors->data() : nullptr);
+}
+
+void GraphicsPipeline::RecordMeshEmulationDraw() {
+    scheduler.Record([this](vk::CommandBuffer cmdbuf) {
+        if (scheduler.GraphicsPipelineMissing()) {
+            return;
+        }
+        for (const auto& draw : mesh_draws) {
+            cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 0,
+                                      draw.descriptor_set, nullptr);
+            if (draw.args.buffer) {
+                cmdbuf.DrawIndirect(draw.args.buffer,
+                                    draw.args.offset + MESH_EMULATION_DRAW_ARGS_OFFSET, 1, 0);
+            } else {
+                if (mesh_emulation->primitive_id_base) {
+                    constexpr VkShaderStageFlags stages{VK_SHADER_STAGE_ALL_GRAPHICS |
+                                                        VK_SHADER_STAGE_COMPUTE_BIT};
+                    cmdbuf.PushConstants(pipeline_layout, stages, MESH_EMULATION_BASE_OFFSET,
+                                         sizeof(draw.primitive_base), &draw.primitive_base);
+                }
+                cmdbuf.Draw(draw.vertices, 1, 0, 0);
+            }
+        }
+    });
 }
 
 void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
@@ -1746,7 +2076,8 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
     }
 
     bool update_descriptors = true;
-    if (descriptor_set_layout && !uses_push_descriptor && !uses_descriptor_buffer) {
+    if (descriptor_set_layout && !mesh_emulation && !uses_push_descriptor &&
+        !uses_descriptor_buffer) {
         const auto* const entries = static_cast<const DescriptorUpdateEntry*>(descriptor_data);
         update_descriptors =
             bind_pipeline || last_descriptor_payload.size() != num_descriptor_entries ||
@@ -1788,18 +2119,13 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
                                  &scale_down_factor);
         }
         if (binding.render_area.uses_render_area) {
-            cmdbuf.PushConstants(pipeline_layout, push_stages, RENDERAREA_LAYOUT_OFFSET,
+            const u32 offset = mesh_emulation && mesh_emulation->primitive_id_base
+                                   ? MESH_EMULATION_RENDER_AREA_OFFSET
+                                   : RENDERAREA_LAYOUT_OFFSET;
+            cmdbuf.PushConstants(pipeline_layout, push_stages, offset,
                                  sizeof(binding.render_area.words), &binding.render_area.words);
         }
-        if (!descriptor_set_layout) {
-            return;
-        }
-        if (mesh_emulation) {
-            // The set the emulation's dispatch committed (see above).
-            if (mesh_descriptor_set) {
-                cmdbuf.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout, 0,
-                                          mesh_descriptor_set, nullptr);
-            }
+        if (!descriptor_set_layout || mesh_emulation) {
             return;
         }
         if (uses_descriptor_buffer) {
@@ -1821,7 +2147,7 @@ void GraphicsPipeline::RecordBinding(const PreparedBinding& binding,
 
 /// Creates the Vulkan pipeline for `render_pass`. A mesh pipeline without VK_EXT_mesh_shader is
 /// built from the mesh emulation's vertex shader as a point, line or triangle list.
-void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
+void GraphicsPipeline::MakePipeline(VkRenderPass render_pass, Common::ThreadWorker* fragment_workers) {
     if (IsMeshPipeline() && !device.IsExtMeshShaderSupported() && !mesh_emulation) {
         return;
     }
@@ -1839,7 +2165,8 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
         // Their binaries are stored under the graphics key, one key per program
         const auto make_compute = [&](VkShaderModule module, VkPipelineLayout layout,
                                       const Shader::Info* info, u64 program) {
-            const bool uses_warp_ops{info && (info->uses_subgroup_vote ||
+            const bool uses_warp_ops{info && (info->orders_warp_shared_memory ||
+                                              info->uses_subgroup_vote ||
                                               info->uses_subgroup_invocation_id ||
                                               info->uses_subgroup_shuffles ||
                                               info->uses_subgroup_mask ||
@@ -2131,8 +2458,14 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
             write_mask |= mask[i] ? mask_table[i] : 0;
         }
         write_mask &= ColorOutputMask(index);
+        // Blending is never applied to an integer target: Vulkan ignores the state there, and Metal
+        // rejects the pipeline outright for it. Mask it off so every driver builds the same state.
+        const auto format{VideoCore::Surface::TryPixelFormatFromRenderTargetFormat(
+            static_cast<Tegra::RenderTargetFormat>(key.state.color_formats[index]))};
+        const bool blend_enabled{blend.enable != 0 &&
+                                 !(format && VideoCore::Surface::IsPixelFormatInteger(*format))};
         cb_attachments.push_back({
-            .blendEnable = blend.enable != 0,
+            .blendEnable = blend_enabled,
             .srcColorBlendFactor = MaxwellToVK::BlendFactor(blend.SourceRGBFactor()),
             .dstColorBlendFactor = MaxwellToVK::BlendFactor(blend.DestRGBFactor()),
             .colorBlendOp = MaxwellToVK::BlendEquation(blend.EquationRGB()),
@@ -2281,7 +2614,8 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
                 : StageFlag(info, MaxwellToVK::ShaderStage(Shader::StageFromIndex(stage)))};
         // Votes, ballots and shuffles span the guest's 32-thread warp. A driver free to pick a
         // narrower subgroup (Intel runs mesh shaders SIMD16) splits the warp and breaks them.
-        const bool uses_warp_ops = info.demoted_conditional_barrier || info.uses_subgroup_vote ||
+        const bool uses_warp_ops = info.demoted_conditional_barrier ||
+                                   info.orders_warp_shared_memory || info.uses_subgroup_vote ||
                                    info.uses_subgroup_invocation_id ||
                                    info.uses_subgroup_shuffles || info.uses_subgroup_mask;
         const bool force_warp_size = !emulated_vertex && uses_warp_ops && device.IsExtSubgroupSizeControlSupported() &&
@@ -2352,9 +2686,31 @@ void GraphicsPipeline::MakePipeline(VkRenderPass render_pass) {
         .basePipelineHandle = nullptr,
         .basePipelineIndex = 0,
     };
-    pipeline = binaries ? binaries->CreateGraphicsPipeline(pipeline_ci, *pipeline_cache,
-                                                           GraphicsRecordKey(key))
-                        : device.GetLogical().CreateGraphicsPipeline(pipeline_ci, *pipeline_cache);
+    const auto& logical = device.GetLogical();
+    if (fragment_workers && !binaries && !is_mesh && !mesh_emulation &&
+        key.state.xfb_enabled == 0 &&
+        (!rasterization_ci.rasterizerDiscardEnable || key.state.extended_dynamic_state_2) &&
+        shader_stages.size() == 2 && shader_stages[0].stage == VK_SHADER_STAGE_VERTEX_BIT &&
+        shader_stages[1].stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
+        try {
+            auto linked = BuildFastLinkedGraphicsPipeline(logical, *pipeline_cache, pipeline_ci,
+                                                          *fragment_workers);
+            linked_libraries = std::move(linked.libraries);
+            pipeline = std::move(linked.pipeline);
+        } catch (const vk::Exception& exception) {
+            if (exception.GetResult() == VK_ERROR_DEVICE_LOST) {
+                throw;
+            }
+            LOG_WARNING(Render_Vulkan,
+                        "Fast-linking graphics pipeline {:016x} failed ({}); building it whole",
+                        key.Hash(), exception.what());
+        }
+    }
+    if (!pipeline) {
+        pipeline = binaries ? binaries->CreateGraphicsPipeline(pipeline_ci, *pipeline_cache,
+                                                               GraphicsRecordKey(key))
+                            : logical.CreateGraphicsPipeline(pipeline_ci, *pipeline_cache);
+    }
     TracePipelineBuild("END", "graphics", key.Hash(), key.unique_hashes, unoptimized,
                        std::chrono::duration<double, std::milli>(
                            std::chrono::steady_clock::now() - trace_begin)
