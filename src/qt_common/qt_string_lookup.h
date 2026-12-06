@@ -3,6 +3,7 @@
 
 #pragma once
 
+#include <QCoreApplication>
 #include <QObject>
 #include <QString>
 #include "frozen/map.h"
@@ -59,12 +60,11 @@ enum StringKey {
     KvdbInvalidMagic,
     KvdbMisaligned,
     KvdbNoImens,
-    RyujinxNoSaveId,
 };
 
 // NB: the constexpr check always succeeds (in clangd at least) if size arg < size
 // always triple-check the size arg
-static const constexpr frozen::map<StringKey, frozen::string, 29> strings = {
+static const constexpr frozen::map<StringKey, frozen::string, 28> strings = {
     // 0-4
     {DataManagerSavesTooltip,
      QT_TR_NOOP("Contains game save data. DO NOT REMOVE UNLESS YOU KNOW WHAT YOU'RE DOING!")},
@@ -76,15 +76,14 @@ static const constexpr frozen::map<StringKey, frozen::string, 29> strings = {
 
     // Key install
     // 5-9
-    {KeyInstallSuccess, QT_TR_NOOP("Decryption Keys were successfully installed")},
-    {KeyInstallInvalidDir, QT_TR_NOOP("Unable to read key directory, aborting")},
+    {KeyInstallSuccess, QT_TR_NOOP("Decryption Keys were successfully installed.")},
+    {KeyInstallInvalidDir, QT_TR_NOOP("Unable to read the key directory.")},
     {KeyInstallErrorFailedCopy, QT_TR_NOOP("One or more keys failed to copy.")},
     {KeyInstallErrorWrongFilename,
-     QT_TR_NOOP("Verify your keys file has a .keys extension and try again.")},
+     QT_TR_NOOP("Verify your key file has a .keys extension and try again.")},
     {KeyInstallErrorFailedInit,
-     QT_TR_NOOP(
-         "Decryption Keys failed to initialize. Check that your dumping tools are up to date and "
-         "re-dump keys.")},
+     QT_TR_NOOP("Decryption Keys failed to initialize. Update your dumping tools and dump the "
+                "keys again.")},
 
     // fw install
     // 10-14
@@ -107,21 +106,24 @@ static const constexpr frozen::map<StringKey, frozen::string, 29> strings = {
 
     // migrator
     // 17-22
-    {MigrationPromptPrefix, QT_TR_NOOP("Eden has detected user data for the following emulators:")},
+    {MigrationPromptPrefix,
+     QT_TR_NOOP("Lichii has detected user data for the following emulators:")},
     {MigrationPrompt,
-     QT_TR_NOOP("Would you like to migrate your data for use in Eden?\n"
+     QT_TR_NOOP("Would you like to migrate your data for use in Lichii?\n"
                 "Select the corresponding button to migrate data from that emulator.\n"
                 "This may take a while.")},
-    {MigrationTooltipClearShader, QT_TR_NOOP("Clearing shader cache is recommended for all "
-                                             "users.\nDo not uncheck unless you know what "
-                                             "you're doing.")},
+    {MigrationTooltipClearShader, QT_TR_NOOP("Clearing shader cache is recommended when migrating "
+                                             "from another emulator.\nEarlier Lichii builds kept "
+                                             "their own cache in Eden's directory.")},
     {MigrationTooltipKeepOld,
      QT_TR_NOOP("Keeps the old data directory. This is recommended if you aren't\n"
                 "space-constrained and want to keep separate data for the old emulator.")},
-    {MigrationTooltipClearOld, QT_TR_NOOP("Deletes the old data directory.\nThis is recommended on "
-                                          "devices with space constraints.")},
+    {MigrationTooltipClearOld, QT_TR_NOOP("Copies and verifies the full profile before moving the "
+                                          "source aside as a recovery backup.\nRequires enough "
+                                          "free space for a full copy. Keep the backup until "
+                                          "you have checked your saves.")},
     {MigrationTooltipLinkOld,
-     QT_TR_NOOP("Creates a filesystem link between the old directory and Eden directory.\n"
+     QT_TR_NOOP("Creates a filesystem link between the old directory and Lichii directory.\n"
                 "This is recommended if you want to share data between emulators.")},
 
     // why am I writing these comments again
@@ -131,11 +133,10 @@ static const constexpr frozen::map<StringKey, frozen::string, 29> strings = {
     {KvdbInvalidMagic, QT_TR_NOOP("Invalid magic header on Ryujinx title database.")},
     {KvdbMisaligned, QT_TR_NOOP("Invalid byte alignment on Ryujinx title database.")},
     {KvdbNoImens, QT_TR_NOOP("No items found in Ryujinx title database.")},
-    {RyujinxNoSaveId, QT_TR_NOOP("Title %1 not found in Ryujinx title database.")},
 };
 
 static inline const QString Lookup(StringKey key) {
-    return QObject::tr(strings.at(key).data());
+    return QCoreApplication::translate("QtCommon::StringLookup", strings.at(key).data());
 }
 
 } // namespace QtCommon::StringLookup

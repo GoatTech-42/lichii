@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// SPDX-FileCopyrightText: Copyright 2018 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <mutex>
@@ -88,7 +87,6 @@ void Fermi2D::Blit() {
     UNIMPLEMENTED_IF_MSG(regs.operation != Operation::SrcCopy, "Operation is not copy");
     UNIMPLEMENTED_IF_MSG(regs.src.layer != 0, "Source layer is not zero");
     UNIMPLEMENTED_IF_MSG(regs.dst.layer != 0, "Destination layer is not zero");
-    UNIMPLEMENTED_IF_MSG(regs.src.depth != 1, "Source depth is not one");
     UNIMPLEMENTED_IF_MSG(regs.clip_enable != 0, "Clipped blit enabled");
 
     const auto& args = regs.pixels_from_memory;
@@ -116,8 +114,17 @@ void Fermi2D::Blit() {
         return;
     }
     const auto bytes_per_pixel = BytesPerBlock(*src_pixel_format);
+    const auto& dst = regs.dst;
+    if (src.height == 0 || dst.height == 0 ||
+        (src.linear == MemoryLayout::Pitch ? src.pitch < bytes_per_pixel : src.width == 0) ||
+        (dst.linear == MemoryLayout::Pitch
+             ? dst.pitch < BytesPerBlock(PixelFormatFromRenderTargetFormat(dst.format))
+             : dst.width == 0)) {
+        LOG_DEBUG(HW_GPU, "Skipping blit with an empty source or destination surface");
+        return;
+    }
     const bool delegate_to_gpu = src.width > 512 && src.height > 512 && bytes_per_pixel <= 8 &&
-                                 src.format != regs.dst.format;
+                                 src.format != dst.format;
 
     auto srcX = args.src_x0;
     auto srcY = args.src_y0;

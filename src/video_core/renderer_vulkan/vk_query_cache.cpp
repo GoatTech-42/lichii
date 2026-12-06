@@ -1,25 +1,27 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
+#include <chrono>
 #include <cstddef>
 #include <limits>
-#include <map>
 #include <memory>
+#include <optional>
 #include <span>
-#include <type_traits>
+#include <thread>
 #include "common/container/unordered_map.h"
 #include <utility>
 #include <vector>
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
 #include "common/bit_util.h"
 #include "common/common_types.h"
+#include "common/logging.h"
 #include "video_core/engines/maxwell_3d.h"
 #include "video_core/host1x/gpu_device_memory_manager.h"
 #include "video_core/query_cache/frame_trace.h"
 #include "video_core/query_cache/query_cache.h"
+#include "video_core/query_cache/samples_query_resolve.h"
 #include "video_core/rasterizer_interface.h"
 #include "video_core/renderer_vulkan/vk_buffer_cache.h"
 #include "video_core/renderer_vulkan/vk_compute_pass.h"
@@ -38,6 +40,15 @@ using Tegra::Engines::Maxwell3D;
 using VideoCommon::QueryType;
 
 namespace {
+// Tilers skip the samples query write sync and the conditional rendering compares (dbb9e0c5fe).
+// Apple GPUs are tilers too: on MoltenVK each sync ends the Metal render pass and adds blit and
+// compute encoders, which Metal serializes (#1068).
+bool IsTilerQueryDriver(VkDriverId driver_id) {
+    return driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY ||
+           driver_id == VK_DRIVER_ID_ARM_PROPRIETARY || driver_id == VK_DRIVER_ID_MESA_TURNIP ||
+           driver_id == VK_DRIVER_ID_MOLTENVK;
+}
+
 class SamplesQueryBank : public VideoCommon::BankBase {
 public:
     static constexpr size_t BANK_SIZE = 256;
@@ -59,11 +70,15 @@ public:
     ~SamplesQueryBank() = default;
 
     void Reset() override {
-        ASSERT(references == 0);
+        ASSERT(References() == 0);
         VideoCommon::BankBase::Reset();
         if (device.IsHostQueryResetSupported()) {
-            const auto& dev = device.GetLogical();
-            dev.ResetQueryPool(*query_pool, 0, BANK_SIZE);
+            // On the Vulkan worker, ahead of the BeginQuery commands recorded after it: a host
+            // reset costs the recording thread ~100 us a bank on AMD's driver. The bank is dead
+            // (no query uses it and the GPU is done with it), so nothing else touches the pool.
+            scheduler.Record([dev = &device.GetLogical(), pool = *query_pool](vk::CommandBuffer) {
+                dev->ResetQueryPool(pool, 0, BANK_SIZE);
+            });
         } else {
             scheduler.RequestOutsideRenderPassOperationContext();
             scheduler.Record([pool = *query_pool](vk::CommandBuffer cmdbuf) {
@@ -83,17 +98,41 @@ public:
         return BankBase::IsDead() && scheduler.IsFree(last_used_tick);
     }
 
-    void Sync(size_t start, size_t size) {
+    void Sync(size_t start, size_t size, u64 written_tick) {
         const auto& dev = device.GetLogical();
-        const VkResult query_result = dev.GetQueryResults(
-            *query_pool, static_cast<u32>(start), static_cast<u32>(size), sizeof(u64) * size,
-            &host_results[start], sizeof(u64), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+        const auto read = [&] {
+            return dev.GetQueryResults(*query_pool, static_cast<u32>(start),
+                                       static_cast<u32>(size), sizeof(u64) * size,
+                                       &host_results[start], sizeof(u64), VK_QUERY_RESULT_64_BIT);
+        };
+        // Polled instead of VK_QUERY_RESULT_WAIT_BIT: once the host GPU has passed the submission
+        // that wrote these queries, their results are written. If they still aren't, that
+        // submission was dropped (the kernel reset a hung ring and recovered without a device
+        // loss), and RADV's wait would spin for 20 s per query.
+        VkResult query_result = read();
+        std::optional<std::chrono::steady_clock::time_point> passed_at;
+        while (query_result == VK_NOT_READY) {
+            scheduler.GetMasterSemaphore().Refresh();
+            if (!passed_at && scheduler.IsFree(written_tick)) {
+                passed_at = std::chrono::steady_clock::now();
+            }
+            if (passed_at &&
+                std::chrono::steady_clock::now() - *passed_at > std::chrono::seconds{1}) {
+                LOG_CRITICAL(Render_Vulkan,
+                             "Occlusion queries {}..{} of bank {} are unavailable 1 s after the "
+                             "GPU passed tick {}: their submission was dropped",
+                             start, start + size, index, written_tick);
+                query_result = VK_ERROR_DEVICE_LOST;
+                break;
+            }
+            std::this_thread::yield();
+            query_result = read();
+        }
         switch (query_result) {
         case VK_SUCCESS:
             return;
         case VK_ERROR_DEVICE_LOST:
             device.ReportLoss();
-            [[fallthrough]];
         default:
             throw vk::Exception(query_result);
         }
@@ -118,8 +157,10 @@ private:
     Scheduler& scheduler;
     const size_t index;
     vk::QueryPool query_pool;
-    std::array<u64, BANK_SIZE> host_results;
-    u64 last_used_tick{};
+    /// The fencing thread writes the results (Sync): on lines of their own, away from the
+    /// members the GPU thread reads at every report.
+    alignas(64) std::array<u64, BANK_SIZE> host_results;
+    alignas(64) u64 last_used_tick{};
 };
 
 using BaseStreamer = VideoCommon::SimpleStreamer<VideoCommon::HostQueryBase>;
@@ -152,16 +193,12 @@ public:
             .pNext = nullptr,
             .flags = 0,
             .size = 8,
-            .usage = VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
             .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
             .queueFamilyIndexCount = 0,
             .pQueueFamilyIndices = nullptr,
         };
         accumulation_buffer = memory_allocator.CreateBuffer(buffer_ci, MemoryUsage::DeviceLocal);
-        scheduler.RequestOutsideRenderPassOperationContext();
-        scheduler.Record([buffer = *accumulation_buffer](vk::CommandBuffer cmdbuf) {
-            cmdbuf.FillBuffer(buffer, 0, 8, 0);
-        });
     }
 
     ~SamplesStreamer() = default;
@@ -205,9 +242,9 @@ public:
             accumulation_value = 0;
         });
         rasterizer->SyncOperation(std::move(func));
-        accumulation_since_last_sync = false;
-        first_accumulation_checkpoint = (std::min)(first_accumulation_checkpoint, num_slots_used);
-        last_accumulation_checkpoint = (std::max)(last_accumulation_checkpoint, num_slots_used);
+        if (reset_boundaries.empty() || reset_boundaries.back() != pending_sync.size()) {
+            reset_boundaries.push_back(pending_sync.size());
+        }
     }
 
     // Called at each submission. The running query carries the count across it: a guest's
@@ -216,9 +253,11 @@ public:
         PauseCounter();
         // A title that counts without resetting or reporting grows the query by a slot at every
         // submission and render pass, and the query keeps every bank it touches alive. Ocarina of
-        // Time's title screen and file select reached 16,384 slots over 64 banks (its gameplay
-        // windows span at most 36 slots). Past a bank, drop the count as a reset would.
-        if (current_query && current_query->size_slots > SamplesQueryBank::BANK_SIZE) {
+        // Time's title screen and file select reached 16,384 slots over 64 banks, while gameplay
+        // windows in Hyrule Field, Kakariko Village, and the Shooting Gallery reach up to 346
+        // slots across two banks. Past 4 banks (1,024 slots), drop the count as a reset would.
+        static constexpr size_t MaxRunningQuerySlots = 4 * SamplesQueryBank::BANK_SIZE;
+        if (current_query && current_query->size_slots > MaxRunningQuerySlots) {
             // It drops a real count. Logged on the 1st, 2nd, 4th, 8th... drop, so a window this
             // long during gameplay doesn't go unnoticed and a title screen doesn't flood the log.
             ++bank_bound_resets;
@@ -255,30 +294,38 @@ public:
         }
         PauseCounter();
         const auto driver_id = device.GetDriverID();
-        if (driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY ||
-            driver_id == VK_DRIVER_ID_ARM_PROPRIETARY || driver_id == VK_DRIVER_ID_MESA_TURNIP) {
+        if (IsTilerQueryDriver(driver_id)) {
             pending_sync.clear();
+            reset_boundaries.clear();
             sync_values_stash.clear();
             return;
         }
         sync_values_stash.clear();
         sync_values_stash.emplace_back();
-        std::vector<HostSyncValues>* sync_values = &sync_values_stash.back();
-        sync_values->reserve(num_slots_used);
-        ::Common::unordered_map<size_t, std::pair<size_t, size_t>> offsets;
         resolve_buffers.clear();
-        size_t resolve_buffer_index = ObtainBuffer<true>(num_slots_used);
+        const size_t resolve_buffer_index = ObtainBuffer<true>(num_slots_used);
         resolve_buffers.push_back(resolve_buffer_index);
-        size_t base_offset = 0;
+        const VkBuffer resolve_buffer = *buffers[resolve_buffer_index];
+        // AMD's drivers wait on each query of a WAIT_BIT copy separately (3.8 us per query, ~5 ms
+        // a frame in Ocarina), and Intel Windows' by about the same (3.1 us each: 220 us a copy,
+        // 17-18 copies a frame, 2.7 ms measured on an Arc Xe3). Queries complete in order on the
+        // queue, so waiting for the newest one is enough before copying the range without the wait.
+        // Intel's Mesa drivers are left out: nothing measured them, and it needs its own check.
+        const bool wait_on_last =
+            driver_id == VK_DRIVER_ID_AMD_PROPRIETARY || driver_id == VK_DRIVER_ID_AMD_OPEN_SOURCE ||
+            driver_id == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS;
 
-        ApplyBanksWideOp<true>(pending_sync, [&](SamplesQueryBank* bank, size_t start,
-                                                 size_t amount) {
-            size_t bank_id = bank->GetIndex();
-            auto& resolve_buffer = buffers[resolve_buffer_index];
-            VkQueryPool query_pool = bank->GetInnerPool();
+        struct QueryCopyRange {
+            VkQueryPool query_pool;
+            size_t start;
+            size_t amount;
+            size_t base_offset;
+        };
+        const auto copy_range = [&](QueryCopyRange range) {
+            const auto [query_pool, start, amount, base_offset] = range;
             scheduler.RequestOutsideRenderPassOperationContext();
-            scheduler.Record([start, amount, base_offset, query_pool,
-                              buffer = *resolve_buffer](vk::CommandBuffer cmdbuf) {
+            scheduler.Record([start, amount, base_offset, query_pool, wait_on_last,
+                              buffer = resolve_buffer](vk::CommandBuffer cmdbuf) {
                 const VkBufferMemoryBarrier copy_query_pool_barrier{
                     .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
                     .pNext = nullptr,
@@ -291,72 +338,103 @@ public:
                     .size = amount * SamplesQueryBank::QUERY_SIZE,
                 };
 
-                cmdbuf.CopyQueryPoolResults(
-                    query_pool, static_cast<u32>(start), static_cast<u32>(amount), buffer,
-                    static_cast<u32>(base_offset), SamplesQueryBank::QUERY_SIZE,
-                    VK_QUERY_RESULT_WAIT_BIT | VK_QUERY_RESULT_64_BIT);
+                if (!wait_on_last || amount == 1) {
+                    cmdbuf.CopyQueryPoolResults(
+                        query_pool, static_cast<u32>(start), static_cast<u32>(amount), buffer,
+                        static_cast<u32>(base_offset), SamplesQueryBank::QUERY_SIZE,
+                        VK_QUERY_RESULT_WAIT_BIT | VK_QUERY_RESULT_64_BIT);
+                } else {
+                    const size_t last = amount - 1;
+                    const VkDeviceSize last_offset =
+                        base_offset + last * SamplesQueryBank::QUERY_SIZE;
+                    cmdbuf.CopyQueryPoolResults(query_pool, static_cast<u32>(start + last), 1,
+                                                buffer, last_offset, SamplesQueryBank::QUERY_SIZE,
+                                                VK_QUERY_RESULT_WAIT_BIT | VK_QUERY_RESULT_64_BIT);
+                    // Orders the unwaited copy after the waited one.
+                    const VkBufferMemoryBarrier waited_barrier{
+                        .sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER,
+                        .pNext = nullptr,
+                        .srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                        .dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT,
+                        .srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED,
+                        .buffer = buffer,
+                        .offset = last_offset,
+                        .size = SamplesQueryBank::QUERY_SIZE,
+                    };
+                    cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
+                                           VK_PIPELINE_STAGE_TRANSFER_BIT, 0, waited_barrier);
+                    cmdbuf.CopyQueryPoolResults(
+                        query_pool, static_cast<u32>(start), static_cast<u32>(last), buffer,
+                        static_cast<u32>(base_offset), SamplesQueryBank::QUERY_SIZE,
+                        VK_QUERY_RESULT_64_BIT);
+                }
                 cmdbuf.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
                                        VK_PIPELINE_STAGE_TRANSFER_BIT, 0, copy_query_pool_barrier);
             });
-            offsets[bank_id] = {start, base_offset};
-            base_offset += amount * SamplesQueryBank::QUERY_SIZE;
-        });
+        };
 
-        // Convert queries
-        bool has_multi_queries = false;
-        for (auto q : pending_sync) {
-            auto* query = GetQuery(q);
-            size_t sync_value_slot = 0;
-            if (True(query->flags & VideoCommon::QueryFlagBits::IsRewritten)) {
-                continue;
-            }
-            if (True(query->flags & VideoCommon::QueryFlagBits::IsInvalidated)) {
-                continue;
-            }
-            if (accumulation_since_last_sync || query->size_slots > 1) {
-                if (!has_multi_queries) {
-                    has_multi_queries = true;
+        std::optional<QueryCopyRange> next_copy;
+        scan_ranges.clear();
+        VideoCommon::ResolveSamplesQueryRanges(
+            pending_sync, reset_boundaries, current_query, has_gpu_carry,
+            [this](size_t query_id) -> const auto& { return *GetQuery(query_id); },
+            [&](std::span<const size_t> reports, const VideoCommon::HostQueryBase& coverage,
+                size_t packed_offset, bool read_carry, bool scan) {
+                size_t copy_offset = packed_offset * SamplesQueryBank::QUERY_SIZE;
+                ApplyBankOp(&coverage, [&](SamplesQueryBank* bank, size_t start, size_t count) {
+                    const auto pool = bank->GetInnerPool();
+                    if (next_copy && next_copy->query_pool == pool &&
+                        next_copy->start + next_copy->amount == start) {
+                        next_copy->amount += count;
+                    } else {
+                        if (next_copy) {
+                            copy_range(*next_copy);
+                        }
+                        next_copy = QueryCopyRange{pool, start, count, copy_offset};
+                    }
+                    copy_offset += count * SamplesQueryBank::QUERY_SIZE;
+                });
+
+                if (scan && resolve_buffers.size() == 1) {
+                    resolve_buffers.push_back(ObtainBuffer<false>(num_slots_used));
                     sync_values_stash.emplace_back();
                 }
-                sync_value_slot = 1;
-            }
-            query->flags |= VideoCommon::QueryFlagBits::IsHostSynced;
-            auto loc_data = offsets[query->start_bank_id];
-            sync_values_stash[sync_value_slot].emplace_back(HostSyncValues{
-                .address = query->guest_address,
-                .size = SamplesQueryBank::QUERY_SIZE,
-                .offset =
-                    loc_data.second + (query->start_slot - loc_data.first + query->size_slots - 1) *
-                                          SamplesQueryBank::QUERY_SIZE,
+                if (scan) {
+                    scan_ranges.push_back({packed_offset, coverage.size_slots, read_carry});
+                }
+                auto& sync_values = sync_values_stash[scan ? 1 : 0];
+                for (const auto report_id : reports) {
+                    auto* query = GetQuery(report_id);
+                    if (True(query->flags & (VideoCommon::QueryFlagBits::IsRewritten |
+                                             VideoCommon::QueryFlagBits::IsInvalidated))) {
+                        continue;
+                    }
+                    query->flags |= VideoCommon::QueryFlagBits::IsHostSynced;
+                    sync_values.emplace_back(HostSyncValues{
+                        .address = query->guest_address,
+                        .size = SamplesQueryBank::QUERY_SIZE,
+                        .offset = (packed_offset + query->size_slots - 1) *
+                                  SamplesQueryBank::QUERY_SIZE,
+                    });
+                }
             });
+        if (next_copy) {
+            copy_range(*next_copy);
+        }
+        for (const auto& range : scan_ranges) {
+            queries_prefix_scan_pass->Run(*accumulation_buffer, *buffers[resolve_buffers[1]],
+                                          resolve_buffer, range.start, range.count,
+                                          range.read_carry);
         }
 
-        if (has_multi_queries) {
-            const size_t min_accumulation_limit =
-                (std::min)(first_accumulation_checkpoint, num_slots_used);
-            const size_t max_accumulation_limit =
-                (std::max)(last_accumulation_checkpoint, num_slots_used);
-            const size_t intermediary_buffer_index = ObtainBuffer<false>(num_slots_used);
-            resolve_buffers.push_back(intermediary_buffer_index);
-            queries_prefix_scan_pass->Run(*accumulation_buffer, *buffers[intermediary_buffer_index],
-                                          *buffers[resolve_buffer_index], num_slots_used,
-                                          min_accumulation_limit, max_accumulation_limit);
-
-        } else {
-            scheduler.RequestOutsideRenderPassOperationContext();
-            scheduler.Record([buffer = *accumulation_buffer](vk::CommandBuffer cmdbuf) {
-                cmdbuf.FillBuffer(buffer, 0, 8, 0);
-            });
-        }
-
+        has_gpu_carry = current_query != nullptr;
         ReplicateCurrentQueryIfNeeded();
         std::function<void()> func([this] { amend_value = accumulation_value; });
         rasterizer->SyncOperation(std::move(func));
         AbandonCurrentQuery();
         num_slots_used = 0;
-        first_accumulation_checkpoint = (std::numeric_limits<size_t>::max)();
-        last_accumulation_checkpoint = 0;
-        accumulation_since_last_sync = has_multi_queries;
+        reset_boundaries.clear();
         pending_sync.clear();
     }
 
@@ -397,19 +475,33 @@ public:
         {
             std::scoped_lock lk(flush_guard);
             pending_flush_sets.emplace_back(std::move(pending_flush_queries));
+            pending_flush_ticks.push_back(scheduler.CurrentTick());
+            // A list the fencing thread is done with, with its capacity: a fence made with
+            // reports pending grew a new one from nothing (~2,400 a second at Ocarina's water).
+            if (!spare_flush_queries.empty()) {
+                pending_flush_queries = std::move(spare_flush_queries.back());
+                spare_flush_queries.pop_back();
+            } else {
+                pending_flush_queries = {};
+            }
         }
     }
 
     void PopUnsyncedQueries() override {
         std::vector<size_t> current_flush_queries;
+        u64 written_tick;
         {
             std::scoped_lock lk(flush_guard);
             current_flush_queries = std::move(pending_flush_sets.front());
             pending_flush_sets.pop_front();
+            written_tick = pending_flush_ticks.front();
+            pending_flush_ticks.pop_front();
         }
-        ApplyBanksWideOp<false>(
-            current_flush_queries,
-            [](SamplesQueryBank* bank, size_t start, size_t amount) { bank->Sync(start, amount); });
+        ApplyBanksWideOp(
+            current_flush_queries, [written_tick](SamplesQueryBank* bank, size_t start,
+                                                  size_t amount) {
+                bank->Sync(start, amount, written_tick);
+            });
         for (auto q : current_flush_queries) {
             auto* query = GetQuery(q);
             u64 total = 0;
@@ -430,33 +522,22 @@ public:
                          static_cast<u32>(query->flags));
             }
         }
+        current_flush_queries.clear();
+        std::scoped_lock lk(flush_guard);
+        if (spare_flush_queries.size() < MaxSpareFlushQueries) {
+            spare_flush_queries.push_back(std::move(current_flush_queries));
+        }
     }
 
 private:
     template <typename Func>
-    void ApplyBankOp(VideoCommon::HostQueryBase* query, Func&& func) {
-        size_t size_slots = query->size_slots;
-        if (size_slots == 0) {
-            return;
-        }
-        size_t bank_id = query->start_bank_id;
-        size_t banks_set = query->size_banks;
-        size_t start_slot = query->start_slot;
-        for (size_t i = 0; i < banks_set; i++) {
-            auto& the_bank = bank_pool.GetBank(bank_id);
-            size_t amount = (std::min)(the_bank.Size() - start_slot, size_slots);
-            func(&the_bank, start_slot, amount);
-            bank_id = the_bank.next_bank - 1;
-            start_slot = 0;
-            size_slots -= amount;
-        }
+    void ApplyBankOp(const VideoCommon::HostQueryBase* query, Func&& func) {
+        bank_pool.ForEachBankOf(*query, std::forward<Func>(func));
     }
     TextureCache& texture_cache;
-    template <bool is_ordered, typename Func>
+    template <typename Func>
     void ApplyBanksWideOp(std::vector<size_t>& queries, Func&& func) {
-        std::conditional_t<is_ordered, std::map<size_t, std::pair<size_t, size_t>>,
-                           ::Common::unordered_map<size_t, std::pair<size_t, size_t>>>
-            indexer;
+        ::Common::unordered_map<size_t, std::pair<size_t, size_t>> indexer;
         for (auto q : queries) {
             auto* query = GetQuery(q);
             ApplyBankOp(query, [&indexer](SamplesQueryBank* bank, size_t start, size_t amount) {
@@ -475,10 +556,8 @@ private:
     }
 
     void ReserveBank() {
-        current_bank_id =
-            bank_pool.ReserveBank([this](std::deque<SamplesQueryBank>& queue, size_t index) {
-                queue.emplace_back(device, scheduler, index);
-            });
+        current_bank_id = bank_pool.ReserveBank(
+            [this](auto& queue, size_t index) { queue.emplace_back(device, scheduler, index); });
         if (current_bank) {
             current_bank->next_bank = current_bank_id + 1;
         }
@@ -530,6 +609,17 @@ private:
             bank->CloseReference(amount);
         });
         ReleaseQuery(query_id);
+    }
+
+    void FreeMany(std::span<const size_t> query_ids) override {
+        std::scoped_lock lk(guard);
+        for (const size_t query_id : query_ids) {
+            auto* query = GetQuery(query_id);
+            ApplyBankOp(query, [](SamplesQueryBank* bank, size_t start, size_t amount) {
+                bank->CloseReference(amount);
+            });
+            ReleaseQuery(query_id);
+        }
     }
 
     void AbandonCurrentQuery() {
@@ -615,12 +705,23 @@ private:
     std::deque<std::vector<HostSyncValues>> sync_values_stash;
     std::vector<size_t> resolve_buffers;
 
+    struct QueryScanRange {
+        size_t start;
+        size_t count;
+        bool read_carry;
+    };
+    std::vector<QueryScanRange> scan_ranges;
+
     // syncing queue
     std::vector<size_t> pending_sync;
+    std::vector<size_t> reset_boundaries;
 
     // flush levels
     std::vector<size_t> pending_flush_queries;
     std::deque<std::vector<size_t>> pending_flush_sets;
+    std::deque<u64> pending_flush_ticks; ///< Tick that recorded each set; guarded by flush_guard
+    static constexpr size_t MaxSpareFlushQueries = 16;
+    std::vector<std::vector<size_t>> spare_flush_queries; ///< Guarded by flush_guard
 
     // State Machine
     size_t current_bank_slot;
@@ -629,12 +730,10 @@ private:
     VkQueryPool current_query_pool;
     size_t current_query_id;
     size_t num_slots_used{};
-    size_t first_accumulation_checkpoint{};
-    size_t last_accumulation_checkpoint{};
-    bool accumulation_since_last_sync{};
+    bool has_gpu_carry{};
     VideoCommon::HostQueryBase* current_query;
     bool has_started{};
-    u64 bank_bound_resets{}; ///< Counts CloseCounter dropped once a query outgrew a bank.
+    u64 bank_bound_resets{}; ///< Counts CloseCounter dropped once a query outgrew the bank bound.
     std::mutex flush_guard;
     std::optional<QueriesPrefixScanPass> queries_prefix_scan_pass;
 };
@@ -663,7 +762,7 @@ public:
     ~TFBQueryBank() = default;
 
     void Reset() override {
-        ASSERT(references == 0);
+        ASSERT(References() == 0);
         VideoCommon::BankBase::Reset();
     }
 
@@ -678,6 +777,7 @@ public:
 
     void Sync(StagingBufferRef& stagging_buffer, size_t extra_offset, size_t start, size_t size) {
         scheduler.RequestOutsideRenderPassOperationContext();
+        Scheduler::CountCopy();
         scheduler.Record([this, dst_buffer = stagging_buffer.buffer, extra_offset, start,
                           size](vk::CommandBuffer cmdbuf) {
             std::array<VkBufferCopy, 1> copy{VkBufferCopy{
@@ -955,6 +1055,8 @@ private:
             return;
         }
         has_flushed_end_pending = true;
+        // The capture writes buffers a command hoisted before this pass could read.
+        scheduler.CloseHoistSlot();
         // Refresh buffers state before beginning transform feedback so counters are up-to-date
         UpdateBuffers();
         if (!has_started || buffers_count == 0) {
@@ -1048,10 +1150,9 @@ private:
 
     std::pair<size_t, size_t> ProduceCounterBuffer(size_t slot_index) {
         if (current_bank == nullptr || current_bank->IsClosed()) {
-            current_bank_id =
-                bank_pool.ReserveBank([this](std::deque<TFBQueryBank>& queue, size_t index) {
-                    queue.emplace_back(scheduler, memory_allocator, index);
-                });
+            current_bank_id = bank_pool.ReserveBank([this](auto& queue, size_t index) {
+                queue.emplace_back(scheduler, memory_allocator, index);
+            });
             current_bank = &bank_pool.GetBank(current_bank_id);
         }
         auto [dont_care, other] = current_bank->Reserve();
@@ -1071,6 +1172,7 @@ private:
             .dstAccessMask = VK_ACCESS_MEMORY_READ_BIT,
         };
         scheduler.RequestOutsideRenderPassOperationContext();
+        Scheduler::CountCopy();
         scheduler.Record([dst_buffer = current_bank->GetBuffer(),
                           src_buffer = counter_buffers[slot_index],
                           src_offset = offsets[slot_index],
@@ -1577,7 +1679,7 @@ bool QueryCacheRuntime::HostConditionalRenderingCompareValues(VideoCommon::Looku
     auto driver_id = impl->device.GetDriverID();
     const bool is_gpu_high = Settings::IsGPULevelHigh();
 
-    if ((!is_gpu_high && driver_id == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS) || driver_id == VK_DRIVER_ID_QUALCOMM_PROPRIETARY || driver_id == VK_DRIVER_ID_ARM_PROPRIETARY || driver_id == VK_DRIVER_ID_MESA_TURNIP) {
+    if ((!is_gpu_high && driver_id == VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS) || IsTilerQueryDriver(driver_id)) {
         EndHostConditionalRendering();
         TraceConditionalRendering("driver-bypass", true, object_1.address, object_2.address);
         return true;
@@ -1702,17 +1804,46 @@ void QueryCacheRuntime::SyncValues(std::span<SyncValuesType> values, VkBuffer ba
     }
 
     // Vulkan part.
-    std::scoped_lock lk(impl->buffer_cache.mutex);
-    impl->buffer_cache.BufferOperations([&] {
+    if (VideoCommon::GpuSplit::PlayingUnlent() && VideoCommon::GpuSplit::QuerySyncEnabled()) {
+        // EDEN_NX2_RENDER_QUERY_SYNC_E: outside a lent call, into the buffers the back obtained
+        // for this op (and outdated the read downloads of); the back's cache is not entered.
         impl->buffers_to_upload_to.clear();
-        for (auto& pair : impl->little_cache) {
-            static constexpr auto sync_info = VideoCommon::ObtainBufferSynchronize::FullSynchronize;
-            const auto post_op = VideoCommon::ObtainBufferOperation::DoNothing;
-            const auto [buffer, offset] = impl->buffer_cache.ObtainCPUBuffer(
-                pair.first, static_cast<u32>(pair.second - pair.first), sync_info, post_op);
-            impl->buffers_to_upload_to.emplace_back(buffer->Handle(), offset);
+        for (const auto& [begin, end] : impl->little_cache) {
+            const QuerySyncTarget* target = nullptr;
+            if (t_query_sync_targets != nullptr) {
+                for (const QuerySyncTarget& candidate : *t_query_sync_targets) {
+                    if (candidate.begin <= begin && end <= candidate.begin + candidate.bytes) {
+                        target = &candidate;
+                        break;
+                    }
+                }
+            }
+            if (target == nullptr) [[unlikely]] {
+                VideoCommon::GpuSplit::Get().NoteQuerySyncMissing();
+                return;
+            }
+            impl->buffers_to_upload_to.emplace_back(target->buffer,
+                                                    target->offset + (begin - target->begin));
         }
-    });
+    } else {
+        std::scoped_lock lk(impl->buffer_cache.mutex);
+        impl->buffer_cache.BufferOperations([&] {
+            impl->buffers_to_upload_to.clear();
+            for (auto& pair : impl->little_cache) {
+                static constexpr auto sync_info =
+                    VideoCommon::ObtainBufferSynchronize::FullSynchronize;
+                const auto post_op = VideoCommon::ObtainBufferOperation::DoNothing;
+                const auto [buffer, offset] = impl->buffer_cache.ObtainCPUBuffer(
+                    pair.first, static_cast<u32>(pair.second - pair.first), sync_info, post_op);
+                impl->buffers_to_upload_to.emplace_back(buffer->Handle(), offset);
+            }
+        });
+        // The copies below are GPU writes the buffer cache doesn't record: reads taken before
+        // them must not keep the bytes they downloaded as the newest.
+        for (const auto& value : values) {
+            impl->buffer_cache.OutdateReadDownloads(value.address, value.size);
+        }
+    }
 
     VkBuffer src_buffer;
     [[maybe_unused]] StagingBufferRef ref;
@@ -1749,6 +1880,7 @@ void QueryCacheRuntime::SyncValues(std::span<SyncValuesType> values, VkBuffer ba
     }
 
     impl->scheduler.RequestOutsideRenderPassOperationContext();
+    Scheduler::CountCopy(impl->buffers_to_upload_to.size());
     impl->scheduler.Record([src_buffer, dst_buffers = std::move(impl->buffers_to_upload_to), vk_copies = std::move(impl->copies_setup)](vk::CommandBuffer cmdbuf) {
         size_t size = dst_buffers.size();
         for (size_t i = 0; i < size; i++) {

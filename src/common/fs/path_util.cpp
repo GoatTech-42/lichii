@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <cstdlib>
 #include <iostream>
 #include <sstream>
 #include "common/container/unordered_map.h"
@@ -22,7 +23,6 @@
 #ifdef _WIN32
 #include <shlobj.h> // Used in GetExeDirectory()
 #else
-#include <cstdlib>     // Used in Get(Home/Data)Directory()
 #include <pwd.h>       // Used in GetHomeDirectory()
 #include <sys/types.h> // Used in GetHomeDirectory()
 #include <unistd.h>    // Used in GetDataDirectory()
@@ -89,6 +89,10 @@ public:
         return legacy_paths.at(legacy_path);
     }
 
+    bool IsPortableMode() const {
+        return portable;
+    }
+
     void CreateEdenPaths() {
         std::for_each(eden_paths.begin(), eden_paths.end(), [](auto &path) {
             void(FS::CreateDirs(path.second));
@@ -114,6 +118,7 @@ public:
 #ifdef _WIN32
         // User directory takes priority over global %AppData% directory
         eden_path = GetExeDirectory() / PORTABLE_DIR;
+        portable = IsDir(eden_path);
         if (!Exists(eden_path) || !IsDir(eden_path)) {
             eden_path = GetAppDataRoamingDirectory() / EDEN_DIR;
         }
@@ -126,13 +131,16 @@ public:
         LEGACY_PATH(Sudachi, SUDACHI)
         LEGACY_PATH(Yuzu, YUZU)
         LEGACY_PATH(Suyu, SUYU)
+        LEGACY_PATH(LegacyEden, EDEN_LEGACY)
 #undef LEGACY_PATH
 #elif __ANDROID__
+        portable = true;
         ASSERT(!eden_path.empty());
         eden_path_cache = eden_path / CACHE_DIR;
         eden_path_config = eden_path / CONFIG_DIR;
 #else
         eden_path = GetCurrentDir() / PORTABLE_DIR;
+        portable = IsDir(eden_path);
         if (!Exists(eden_path) || !IsDir(eden_path)) {
             eden_path = GetDataDirectory("XDG_DATA_HOME") / EDEN_DIR;
             eden_path_cache = GetDataDirectory("XDG_CACHE_HOME") / EDEN_DIR;
@@ -148,6 +156,7 @@ public:
         LEGACY_PATH(Sudachi, SUDACHI)
         LEGACY_PATH(Yuzu, YUZU)
         LEGACY_PATH(Suyu, SUYU)
+        LEGACY_PATH(LegacyEden, EDEN_LEGACY)
 #undef LEGACY_PATH
 #endif
         // data
@@ -169,6 +178,8 @@ public:
         GenerateEdenPath(EdenPath::TASDir, eden_path / TAS_DIR);
         GenerateEdenPath(EdenPath::IconsDir, eden_path / ICONS_DIR);
         GenerateEdenPath(EdenPath::StreamlineDir, eden_path / STREAMLINE_DIR);
+        GenerateEdenPath(EdenPath::FidelityFxDir, eden_path / FIDELITYFX_DIR);
+        GenerateEdenPath(EdenPath::FlyHighDir, eden_path / FLYHIGH_DIR);
         // config
         GenerateEdenPath(EdenPath::ConfigDir, eden_path_config);
         // cache
@@ -202,6 +213,7 @@ private:
 
     ::Common::unordered_map<EdenPath, fs::path> eden_paths;
     ::Common::unordered_map<EmuPath, fs::path> legacy_paths;
+    bool portable{};
 };
 
 bool ValidatePath(const fs::path& path) {
@@ -285,6 +297,10 @@ void SetAppDirectory(const std::string& app_directory) {
     PathManagerImpl::GetInstance().Reinitialize(app_directory);
 }
 
+bool IsPortableMode() {
+    return PathManagerImpl::GetInstance().IsPortableMode();
+}
+
 const fs::path& GetEdenPath(EdenPath eden_path) {
     return PathManagerImpl::GetInstance().GetEdenPathImpl(eden_path);
 }
@@ -328,6 +344,28 @@ fs::path GetExeDirectory() {
 }
 
 fs::path GetAppDataRoamingDirectory() {
+    // EDEN_APPDATA_ROAMING stands in for the known folder, as XDG_DATA_HOME and the like do on
+    // other systems, so that a test run can keep away from the user's own data: the paths the
+    // path manager hands out (unless a portable "user" folder beside the executable wins), the
+    // legacy emulators' folders checked for import, and the switch file. It does not cover the
+    // temporary folder (TMP and TEMP). The known folder ignores %APPDATA%, which a user's
+    // environment may set for other reasons. A relative value is ignored, as the XDG variables'
+    // are, and said so: a run that meant to be isolated would otherwise use the real folder
+    // without a sign (cmd's `set NAME="C:\dir"` keeps the quotes, which make it relative).
+    if (const wchar_t* const override_path = _wgetenv(L"EDEN_APPDATA_ROAMING")) {
+        const fs::path path{override_path};
+        if (path.is_absolute()) {
+            return path;
+        }
+        static std::atomic_flag warned = ATOMIC_FLAG_INIT;
+        if (!warned.test_and_set()) {
+            LOG_WARNING(Common_Filesystem,
+                        "EDEN_APPDATA_ROAMING is set but not an absolute path ({}): it is ignored, "
+                        "and the user's %APPDATA% folder is used",
+                        PathToUTF8String(path));
+        }
+    }
+
     PWSTR appdata_roaming_path = nullptr;
 
     SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &appdata_roaming_path);
@@ -348,7 +386,7 @@ fs::path GetAppDataRoamingDirectory() {
 fs::path GetHomeDirectory() {
     const char* home_env_var = getenv("HOME");
 
-    if (home_env_var) {
+    if (home_env_var && *home_env_var != '\0') {
         return fs::path{home_env_var};
     }
 
@@ -369,7 +407,9 @@ fs::path GetHomeDirectory() {
 fs::path GetDataDirectory(const std::string& env_name) {
     const char* data_env_var = getenv(env_name.c_str());
 
-    if (data_env_var) {
+    // The XDG spec says to ignore an empty or relative value, which would otherwise put the
+    // data directory under the current working directory.
+    if (data_env_var && fs::path{data_env_var}.is_absolute()) {
         return fs::path{data_env_var};
     }
 

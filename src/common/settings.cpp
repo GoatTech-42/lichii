@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <version>
@@ -10,13 +9,14 @@
 #include <exception>
 #include <stdexcept>
 #endif
+#include <atomic>
 #include <compare>
 #include <cstddef>
+#include <deque>
 #include <filesystem>
 #include <functional>
 #include <string_view>
 #include <type_traits>
-#include <deque>
 #include <fmt/core.h>
 
 #include "common/settings_enums.h"
@@ -24,6 +24,7 @@
 #include "common/fs/fs_util.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
+#include "common/nextendo.h"
 #include "common/settings.h"
 #include "common/time_zone.h"
 
@@ -47,6 +48,10 @@ SETTING(u16, false);
 SWITCHABLE(AnisotropyMode, true);
 SWITCHABLE(AntiAliasing, false);
 SWITCHABLE(OotAntiAliasing, false);
+SWITCHABLE(NvidiaDlssQuality, false);
+SWITCHABLE(NvidiaDlssPreset, false);
+SWITCHABLE(HdrMode, false);
+SWITCHABLE(HdrSwapchain, false);
 SWITCHABLE(AspectRatio, true);
 SWITCHABLE(AstcDecodeMode, true);
 SWITCHABLE(AstcRecompression, true);
@@ -83,6 +88,47 @@ SWITCHABLE(ConfirmStop, true);
 #endif
 
 Values values;
+
+namespace {
+std::atomic<u32> nvidia_dlss_runtime_options{};
+std::atomic<u32> applied_ocarina_render_scale{};
+}
+
+void RefreshNvidiaDlssRuntimeSettings() {
+    nvidia_dlss_runtime_options.store(
+        static_cast<u32>(values.nvidia_dlss_quality.GetValue()) |
+            (static_cast<u32>(values.nvidia_dlss_preset.GetValue()) << 8),
+        std::memory_order_relaxed);
+}
+
+std::optional<NvidiaDlssQuality> OcarinaDlssRenderScale() {
+    const auto quality = values.nvidia_dlss_quality.GetValue();
+    if (!values.nvidia_dlss.GetValue() || !IsDockedMode() ||
+        (quality != NvidiaDlssQuality::Balanced && quality != NvidiaDlssQuality::Performance &&
+         quality != NvidiaDlssQuality::UltraPerformance)) {
+        return std::nullopt;
+    }
+    return quality;
+}
+
+void SetAppliedOcarinaRenderScale(std::optional<NvidiaDlssQuality> quality) {
+    applied_ocarina_render_scale.store(quality ? static_cast<u32>(*quality) + 1 : 0,
+                                       std::memory_order_relaxed);
+}
+
+std::optional<NvidiaDlssQuality> AppliedOcarinaRenderScale() {
+    const u32 value = applied_ocarina_render_scale.load(std::memory_order_relaxed);
+    if (value == 0) {
+        return std::nullopt;
+    }
+    return static_cast<NvidiaDlssQuality>(value - 1);
+}
+
+NvidiaDlssRuntimeSettings GetNvidiaDlssRuntimeSettings() {
+    const u32 options = nvidia_dlss_runtime_options.load(std::memory_order_relaxed);
+    return {static_cast<NvidiaDlssQuality>(options & 0xff),
+            static_cast<NvidiaDlssPreset>((options >> 8) & 0xff)};
+}
 
 std::string GetTimeZoneString(TimeZone time_zone) {
     const auto time_zone_index = static_cast<std::size_t>(time_zone);
@@ -198,22 +244,26 @@ bool IsFastmemEnabled() {
 
 static bool is_nce_enabled = false;
 
-void SetNceEnabled(bool is_39bit) {
-    const bool is_nce_selected = values.cpu_backend.GetValue() == CpuBackend::Nce;
-    if (is_nce_selected && !IsFastmemEnabled()) {
-        LOG_WARNING(Common, "Fastmem is required to natively execute code in a performant manner, "
-                            "falling back to Dynarmic");
-    }
-    if (is_nce_selected && !is_39bit) {
-        LOG_WARNING(
-            Common,
-            "Program does not utilize 39-bit address space, unable to natively execute code");
-    }
-    is_nce_enabled = IsFastmemEnabled() && is_nce_selected && is_39bit;
+void SetNceEnabled(bool enabled) {
+    is_nce_enabled = enabled;
 }
 
 bool IsNceEnabled() {
     return is_nce_enabled;
+}
+
+static std::optional<u16> gdbstub_launch_port;
+
+void SetGdbStubLaunchPort(u16 port) {
+    gdbstub_launch_port = port;
+}
+
+bool IsGdbStubEnabled() {
+    return gdbstub_launch_port.has_value() || values.use_gdbstub.GetValue();
+}
+
+u16 GdbStubPort() {
+    return gdbstub_launch_port.value_or(values.gdbstub_port.GetValue());
 }
 
 static u64 current_program_id = 0;
@@ -230,6 +280,14 @@ static bool current_program_is_switch2 = false;
 
 void SetCurrentProgramIsSwitch2(bool is_switch2) {
     current_program_is_switch2 = is_switch2;
+}
+
+bool ReactiveFlushing() {
+    return values.use_reactive_flushing.GetValue() || values.force_reactive_flushing;
+}
+
+bool SkipCpuInnerInvalidation() {
+    return values.skip_cpu_inner_invalidation.GetValue() && !values.keep_cpu_inner_invalidation;
 }
 
 bool CurrentProgramIsSwitch2() {
@@ -390,10 +448,22 @@ void TranslateResolutionInfo(ResolutionSetup setup, ResolutionScalingInfo& info)
     info.active = info.up_scale != 1 || info.down_shift != 0;
 }
 
-void UpdateRescalingInfo() {
-    const auto setup = values.resolution_setup.GetValue();
-    auto& info = values.resolution_info;
-    TranslateResolutionInfo(setup, info);
+bool ResolutionScaleLockedTo1X(u64 program_id) {
+    switch (program_id) {
+    case 0x01003BC0000A0000ULL:
+    case 0x0100F8F0000A2000ULL:
+    case 0x01003C700009C000ULL:
+    case 0x0100C2500FC20000ULL:
+        return true;
+    default:
+        return false;
+    }
+}
+
+void Values::UpdateRescalingInfo(u64 program_id) {
+    const auto setup =
+        ResolutionScaleLockedTo1X(program_id) ? ResolutionSetup::Res1X : resolution_setup.GetValue();
+    TranslateResolutionInfo(setup, resolution_info);
 }
 
 u32 FrameGenMultiplier() {
@@ -442,7 +512,18 @@ void SetConfiguringGlobal(bool is_global) {
     configuring_global = is_global;
 }
 
+bool OnlineSpeedLocked() {
+    return Common::Nextendo::GameSpeedLocked();
+}
+
+bool SpeedLimitEnabled() {
+    return OnlineSpeedLocked() || values.use_speed_limit.GetValue();
+}
+
 u16 SpeedLimit() {
+    if (OnlineSpeedLocked()) {
+        return 100;
+    }
     switch (SpeedMode(values.current_speed_mode)) {
     case SpeedMode::Standard:
         return values.speed_limit.GetValue();
@@ -457,7 +538,16 @@ u16 SpeedLimit() {
     return 100;
 }
 
+void SetSpeedLimitEnabled(bool enabled) {
+    if (!OnlineSpeedLocked()) {
+        values.use_speed_limit.SetValue(enabled);
+    }
+}
+
 void SetSpeedMode(const SpeedMode& mode) {
+    if (OnlineSpeedLocked()) {
+        return;
+    }
     values.current_speed_mode.SetValue(mode);
 
     switch (mode) {
@@ -472,7 +562,7 @@ void SetSpeedMode(const SpeedMode& mode) {
 }
 
 void ToggleStandardMode() {
-    values.use_speed_limit.SetValue(!values.use_speed_limit.GetValue());
+    SetSpeedLimitEnabled(!SpeedLimitEnabled());
     SetSpeedMode(SpeedMode::Standard);
 }
 
@@ -488,6 +578,18 @@ void ToggleSlowMode() {
         SetSpeedMode(SpeedMode::Slow);
     else
         SetSpeedMode(SpeedMode::Standard);
+}
+
+CpuClock GuestCpuClock() {
+    return Common::Nextendo::GameOnlineEnabled() ? CpuClock::Normal : values.cpu_clock.GetValue();
+}
+
+bool SyncCoreSpeedEnabled() {
+    return !Common::Nextendo::GameOnlineEnabled() && values.sync_core_speed.GetValue();
+}
+
+FramePacingMode HostFramePacingMode() {
+    return OnlineSpeedLocked() ? FramePacingMode::Target_Auto : values.frame_pacing_mode.GetValue();
 }
 
 bool IsOpenGL() {

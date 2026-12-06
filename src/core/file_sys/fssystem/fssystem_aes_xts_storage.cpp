@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2025 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// SPDX-FileCopyrightText: Copyright 2023 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
@@ -98,6 +97,10 @@ size_t AesXtsStorage::Read(u8* buffer, size_t size, size_t offset) const {
 
 size_t AesXtsStorage::GetSize() const {
     return m_base_storage->GetSize();
+}
+
+size_t AesXtsStorage::GetHeldSizeInRange(size_t offset, size_t length) const {
+    return m_base_storage->GetHeldSizeInRange(offset, length);
 }
 
 } // namespace FileSys

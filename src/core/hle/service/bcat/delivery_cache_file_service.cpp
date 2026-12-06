@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// SPDX-FileCopyrightText: Copyright 2024 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include "common/string_util.h"
@@ -39,7 +38,7 @@ Result IDeliveryCacheFileService::Open(const DirectoryName& dir_name_raw,
     LOG_DEBUG(Service_BCAT, "called, dir_name={}, file_name={}", dir_name, file_name);
 
     R_TRY(VerifyNameValidDir(dir_name_raw));
-    R_TRY(VerifyNameValidDir(file_name_raw));
+    R_TRY(VerifyNameValidFile(file_name_raw));
     R_UNLESS(current_file == nullptr, ResultEntityAlreadyOpen);
 
     const auto dir = root->GetSubdirectory(dir_name);
@@ -57,7 +56,8 @@ Result IDeliveryCacheFileService::Read(Out<u64> out_buffer_size, u64 offset,
 
     R_UNLESS(current_file != nullptr, ResultNoOpenEntry);
 
-    *out_buffer_size = std::min<u64>(current_file->GetSize() - offset, out_buffer.size());
+    const u64 size = current_file->GetSize();
+    *out_buffer_size = offset < size ? (std::min<u64>)(size - offset, out_buffer.size()) : 0;
     const auto buffer = current_file->ReadBytes(*out_buffer_size, offset);
     memcpy(out_buffer.data(), buffer.data(), buffer.size());
 
@@ -78,7 +78,7 @@ Result IDeliveryCacheFileService::GetDigest(Out<BcatDigest> out_digest) {
 
     R_UNLESS(current_file != nullptr, ResultNoOpenEntry);
 
-    //*out_digest = DigestFile(current_file);
+    *out_digest = DigestFile(current_file);
     R_SUCCEED();
 }
 

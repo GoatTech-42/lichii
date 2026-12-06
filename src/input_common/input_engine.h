@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// SPDX-FileCopyrightText: Copyright 2021 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #pragma once
@@ -131,6 +130,11 @@ public:
         return false;
     }
 
+    // Returns true if the device smooths vibrations itself and takes every update
+    virtual bool IsVibrationStreamed([[maybe_unused]] const PadIdentifier& identifier) {
+        return false;
+    }
+
     // Sets polling mode to a controller
     virtual Common::Input::DriverResult SetPollingMode(
         [[maybe_unused]] const PadIdentifier& identifier,
@@ -240,6 +244,7 @@ public:
     void PreSetMotion(const PadIdentifier& identifier, int motion);
     void ResetButtonState();
     void ResetAnalogState();
+    void ResetControllerInput(const PadIdentifier& identifier);
 
     bool GetButton(const PadIdentifier& identifier, int button) const;
     bool GetHatButton(const PadIdentifier& identifier, int button, u8 direction) const;
@@ -299,6 +304,14 @@ private:
     mutable std::mutex mutex;
     mutable std::mutex mutex_callback;
     bool configuring{false};
+    /// First motion value of each sensor since mapping began; later values are compared with it
+    /// (sensors reporting hundreds of times a second change too little from one to the next).
+    struct MotionBaseline {
+        PadIdentifier identifier;
+        int motion;
+        BasicMotion value;
+    };
+    std::vector<MotionBaseline> motion_baselines;
     const std::string input_engine;
     int last_callback_key = 0;
     ::Common::unordered_map<PadIdentifier, ControllerData> controller_list;

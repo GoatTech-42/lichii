@@ -1,7 +1,6 @@
 // SPDX-FileCopyrightText: Copyright 2026 Eden Emulator Project
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// SPDX-FileCopyrightText: Copyright 2020 yuzu Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
@@ -32,8 +31,48 @@ using VideoCore::Surface::SurfaceType;
 constexpr u32 RescaleHeightThreshold = 288;
 constexpr u32 DownscaleHeightThreshold = 512;
 
+namespace {
+
+bool IsBlockCompressed(PixelFormat format) {
+    switch (format) {
+    case PixelFormat::BC1_RGBA_UNORM:
+    case PixelFormat::BC2_UNORM:
+    case PixelFormat::BC3_UNORM:
+    case PixelFormat::BC4_UNORM:
+    case PixelFormat::BC4_SNORM:
+    case PixelFormat::BC5_UNORM:
+    case PixelFormat::BC5_SNORM:
+    case PixelFormat::BC6H_UFLOAT:
+    case PixelFormat::BC6H_SFLOAT:
+    case PixelFormat::BC7_UNORM:
+    case PixelFormat::BC7_SRGB:
+    // sRGB conversion picks another pixel format with the same stored blocks: both views of one
+    // allocation have to select the same order.
+    case PixelFormat::BC1_RGBA_SRGB:
+    case PixelFormat::BC2_SRGB:
+    case PixelFormat::BC3_SRGB:
+        return true;
+    default:
+        return false;
+    }
+}
+
+} // namespace
+
+bool IsMaxwellGobUpload(const ImageInfo& info, const TICEntry& config) {
+    if (config.load_store_hint == 0 || !config.IsBlockLinear() || info.maxwell_gob_layout ||
+        info.num_samples != 1 || config.BaseLayer() != 0) {
+        return false;
+    }
+    if (info.type == ImageType::e3D) {
+        return info.format == PixelFormat::A8B8G8R8_UNORM &&
+               info.size == Extent3D{16, 16, 16} && info.resources.levels == 1;
+    }
+    return IsBlockCompressed(info.format) || info.format == PixelFormat::R8_UNORM;
+}
+
 ImageInfo::ImageInfo(const TICEntry& config) noexcept {
-    forced_flushed = config.IsPitchLinear() && !Settings::values.use_reactive_flushing.GetValue();
+    forced_flushed = config.IsPitchLinear() && !Settings::ReactiveFlushing();
     dma_downloaded = forced_flushed;
     format = PixelFormatFromTextureInfo(config.format, config.r_type, config.g_type, config.b_type,
                                         config.a_type, config.srgb_conversion);
@@ -47,6 +86,9 @@ ImageInfo::ImageInfo(const TICEntry& config) noexcept {
             .height = config.block_height,
             .depth = config.block_depth,
         };
+        maxwell_gob_layout = config.load_store_hint != 0 &&
+                             config.texture_type != TextureType::Texture3D &&
+                             (format == PixelFormat::BC7_UNORM || format == PixelFormat::BC7_SRGB);
     }
     rescaleable = false;
     is_sparse = config.is_sparse != 0;
@@ -107,7 +149,7 @@ ImageInfo::ImageInfo(const TICEntry& config) noexcept {
         resources.layers = config.BaseLayer() + 6;
         break;
     case TextureType::TextureCubeArray:
-        UNIMPLEMENTED_IF(config.load_store_hint != 0);
+        UNIMPLEMENTED_IF(config.load_store_hint != 0 && !maxwell_gob_layout);
         type = ImageType::e2D;
         size.width = config.Width();
         size.height = config.Height();
@@ -157,7 +199,7 @@ ImageInfo::ImageInfo(const TICEntry& config) noexcept {
 ImageInfo::ImageInfo(const Maxwell3D::Regs::RenderTargetConfig& ct,
                      Tegra::Texture::MsaaMode msaa_mode) noexcept {
     forced_flushed =
-        ct.tile_mode.is_pitch_linear && !Settings::values.use_reactive_flushing.GetValue();
+        ct.tile_mode.is_pitch_linear && !Settings::ReactiveFlushing();
     dma_downloaded = forced_flushed;
     format = VideoCore::Surface::PixelFormatFromRenderTargetFormat(ct.format);
     rescaleable = false;
@@ -198,7 +240,7 @@ ImageInfo::ImageInfo(const Maxwell3D::Regs::RenderTargetConfig& ct,
 ImageInfo::ImageInfo(const Maxwell3D::Regs::Zeta& zt, const Maxwell3D::Regs::ZetaSize& zt_size,
                      Tegra::Texture::MsaaMode msaa_mode) noexcept {
     forced_flushed =
-        zt.tile_mode.is_pitch_linear && !Settings::values.use_reactive_flushing.GetValue();
+        zt.tile_mode.is_pitch_linear && !Settings::ReactiveFlushing();
     dma_downloaded = forced_flushed;
     format = VideoCore::Surface::PixelFormatFromDepthFormat(zt.format);
     size.width = zt_size.width;
@@ -241,7 +283,7 @@ ImageInfo::ImageInfo(const Maxwell3D::Regs::Zeta& zt, const Maxwell3D::Regs::Zet
 ImageInfo::ImageInfo(const Fermi2D::Surface& config) noexcept {
     UNIMPLEMENTED_IF_MSG(config.layer != 0, "Surface layer is not zero");
     forced_flushed = config.linear == Fermi2D::MemoryLayout::Pitch &&
-                     !Settings::values.use_reactive_flushing.GetValue();
+                     !Settings::ReactiveFlushing();
     dma_downloaded = forced_flushed;
     format = VideoCore::Surface::PixelFormatFromRenderTargetFormat(config.format);
     rescaleable = false;
