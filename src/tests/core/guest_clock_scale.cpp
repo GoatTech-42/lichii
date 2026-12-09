@@ -76,6 +76,17 @@ TEST_CASE("ScaleTimeoutNsFromGuest: float product past u64 clamps without UB", "
           2'000'000'000);
 }
 
+TEST_CASE("Zero speed limit cannot scale either path", "[core][timing]") {
+    // The speed_limit setting's range starts at 0; with sync on, both the
+    // counter and the timeout scaling must skip it alike, or waits and the
+    // counter land in different time bases (and the counter's division by
+    // zero is not a number at all).
+    CHECK(ScaleTicksToGuest(1000, CpuClock::Normal, true, 0.0) == 1000);
+    CHECK(ScaleTimeoutNsFromGuest(1'000'000, CpuClock::Normal, true, 0.0) == 1'000'000);
+    CHECK(ScaleTimeoutNsFromGuest(16'000'000, CpuClock::Overclock, true, 0.0) ==
+          ScaleTimeoutNsFromGuest(16'000'000, CpuClock::Overclock, false, 0.0));
+}
+
 TEST_CASE("SaturatingAddDeadline clamps instead of wrapping negative", "[core][timing]") {
     const s64 max = (std::numeric_limits<s64>::max)();
     CHECK(SaturatingAddDeadline(100, 200, 2) == 302);

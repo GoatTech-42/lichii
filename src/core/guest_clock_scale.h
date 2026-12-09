@@ -33,7 +33,10 @@ constexpr u32 CpuClockTargetMhz(Settings::CpuClock clock) {
     if (const u32 target = CpuClockTargetMhz(clock); target != CPU_CLOCK_BASE_MHZ) {
         ticks = ticks * target / CPU_CLOCK_BASE_MHZ;
     }
-    if (sync_core_speed) {
+    // A zero speed limit (the setting's range starts at 0) cannot scale:
+    // dividing by it is not a counter. Both scale functions skip sync scaling
+    // for it alike, so the counter and the timeouts stay in one time base.
+    if (sync_core_speed && speed_limit > 0.0) {
         ticks = static_cast<u64>(f64(ticks) / speed_limit);
     }
     return ticks;
@@ -54,13 +57,11 @@ constexpr u32 CpuClockTargetMhz(Settings::CpuClock clock) {
     if (const u32 target = CpuClockTargetMhz(clock); target != CPU_CLOCK_BASE_MHZ) {
         scaled = Common::MultiplyAndDivide64(scaled, CPU_CLOCK_BASE_MHZ, target);
     }
-    if (sync_core_speed) {
+    if (sync_core_speed && speed_limit > 0.0) {
         // Clamp in the floating-point domain: converting a product outside
         // u64's range would be UB before any integer clamp could run.
         const f64 product = f64(scaled) * speed_limit;
-        scaled = product >= f64(kMax) ? kMax
-               : product <= 0.0       ? 0
-                                      : static_cast<u64>(product);
+        scaled = product >= f64(kMax) ? kMax : static_cast<u64>(product);
     }
     return static_cast<s64>(scaled > kMax ? kMax : scaled);
 }
