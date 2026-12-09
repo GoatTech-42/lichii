@@ -8,6 +8,7 @@
 
 namespace {
 
+using Core::Timing::SaturatingAddDeadline;
 using Core::Timing::ScaleTicksToGuest;
 using Core::Timing::ScaleTimeoutNsFromGuest;
 using Settings::CpuClock;
@@ -61,6 +62,26 @@ TEST_CASE("ScaleTimeoutNsFromGuest: huge timeouts clamp without overflow", "[cor
     CHECK(ScaleTimeoutNsFromGuest(max, CpuClock::Boost, false, 1.0) <= max);
     // sync at the 500% limit scales a huge value up; must clamp, not wrap.
     CHECK(ScaleTimeoutNsFromGuest(max / 2, CpuClock::Boost, true, 5.0) == max);
+}
+
+TEST_CASE("ScaleTimeoutNsFromGuest: float product past u64 clamps without UB", "[core][timing]") {
+    const s64 max = (std::numeric_limits<s64>::max)();
+    // Normal clock leaves the value unscaled, so sync at 500% pushes the f64
+    // product past u64's range: the clamp must run before the conversion.
+    CHECK(ScaleTimeoutNsFromGuest(max / 2, CpuClock::Normal, true, 5.0) == max);
+    CHECK(ScaleTimeoutNsFromGuest(max, CpuClock::Normal, true, 5.0) == max);
+    CHECK(ScaleTimeoutNsFromGuest(max, CpuClock::Overclock, true, 5.0) == max);
+    // A product inside u64's range still scales normally.
+    CHECK(ScaleTimeoutNsFromGuest(1'000'000'000, CpuClock::Normal, true, 2.0) ==
+          2'000'000'000);
+}
+
+TEST_CASE("SaturatingAddDeadline clamps instead of wrapping negative", "[core][timing]") {
+    const s64 max = (std::numeric_limits<s64>::max)();
+    CHECK(SaturatingAddDeadline(100, 200, 2) == 302);
+    CHECK(SaturatingAddDeadline(0, max, 2) == max);
+    CHECK(SaturatingAddDeadline(max - 1, 5, 2) == max);
+    CHECK(SaturatingAddDeadline(max, max, 2) == max);
 }
 
 TEST_CASE("Sleep and counter share a time base", "[core][timing]") {

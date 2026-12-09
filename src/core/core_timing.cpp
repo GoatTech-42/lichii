@@ -553,8 +553,24 @@ std::chrono::nanoseconds CoreTiming::GetGlobalTimeNs() const noexcept {
 }
 
 s64 CoreTiming::ScaleGuestTimeoutNs(s64 timeout_ns) const {
-    return ScaleTimeoutNsFromGuest(timeout_ns, Settings::GuestCpuClock(),
-                                   Settings::SyncCoreSpeedEnabled(),
+    Settings::CpuClock clock;
+    bool sync_core_speed;
+#if defined(ARCHITECTURE_x86_64)
+    // Read the same applied pair as GetClockTicksIn: a Normal-to-Overclock
+    // update writes the setting before RefreshInlineCntpct, and deadlines
+    // computed against live settings would sit in a time base the counter
+    // does not use until the refresh.
+    const u32 mode = inline_cntpct_mode.load(std::memory_order_relaxed);
+    if (mode != InlineCntpctDisabled) {
+        clock = static_cast<Settings::CpuClock>(mode >> 1);
+        sync_core_speed = (mode & CntpctSyncSpeed) != 0;
+    } else
+#endif
+    {
+        clock = Settings::GuestCpuClock();
+        sync_core_speed = Settings::SyncCoreSpeedEnabled();
+    }
+    return ScaleTimeoutNsFromGuest(timeout_ns, clock, sync_core_speed,
                                    f64(Settings::SpeedLimit()) * 0.01);
 }
 
