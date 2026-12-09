@@ -4,6 +4,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <cstring>
+#include <limits>
 
 #include "common/string_util.h"
 #include "core/file_sys/kernel_executable.h"
@@ -141,6 +142,25 @@ KIP::KIP(const VirtualFile& file) : status(Loader::ResultStatus::Success) {
                 status = Loader::ResultStatus::ErrorBLZDecompressionFailed;
                 return;
             }
+        }
+    }
+
+    // The loader copies sections 0-2 into an image of PageAlignUp(bss offset) + bss size bytes
+    // (AppLoader_KIP::Load) with no bounds checks of its own: every copied span must fit that
+    // image. Header fields are u32; sum in 64 bits so a near-4 GiB layout cannot wrap the
+    // loader's 32-bit size computation.
+    const u64 bss_offset = header.sections[3].offset;
+    const u64 image_size =
+        ((bss_offset + 0xFFF) & ~u64{0xFFF}) + u64{header.sections[3].decompressed_size};
+    if (image_size > (std::numeric_limits<u32>::max)()) {
+        status = Loader::ResultStatus::ErrorBadKIPHeader;
+        return;
+    }
+    for (std::size_t i = 0; i < 3; ++i) {
+        const u64 offset = header.sections[i].offset;
+        if (offset > image_size || decompressed_sections[i].size() > image_size - offset) {
+            status = Loader::ResultStatus::ErrorBadKIPHeader;
+            return;
         }
     }
 }
