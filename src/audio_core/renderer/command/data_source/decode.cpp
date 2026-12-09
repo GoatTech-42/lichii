@@ -228,6 +228,14 @@ void DecodeFromWaveBuffers(Core::Memory::Memory& memory, const DecodeFromWaveBuf
 
     const auto sample_rate_ratio{Common::FixedPoint<49, 15>(
         (f32)args.source_sample_rate / (f32)args.target_sample_rate * (f32)args.pitch)};
+
+    // The guest sets the voice's pitch unvalidated; a pitch of 0 makes the
+    // ratio zero, and the max_remaining_sample_count division below would
+    // divide by it. Such a voice produces no samples.
+    if (sample_rate_ratio.to_raw() == 0) {
+        return;
+    }
+
     const auto size_required{fraction + remaining_sample_count * sample_rate_ratio};
 
     if (size_required < 0) {
