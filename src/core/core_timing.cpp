@@ -570,6 +570,15 @@ s64 CoreTiming::ScaleGuestTimeoutNs(s64 timeout_ns) const {
         clock = Settings::GuestCpuClock();
         sync_core_speed = Settings::SyncCoreSpeedEnabled();
     }
+    if (Settings::IsNceEnabled()) {
+        // NCE's patched CNTPCT read (arm/nce/patcher.cpp) applies only the
+        // guest-frequency factor: overclock and core-speed sync never reach
+        // the counter the guest observes. Scaling its timeouts by them would
+        // move every wait out of that counter's time base (a 2x overclock
+        // would halve each sleep), so NCE timeouts stay unscaled.
+        clock = Settings::CpuClock::Normal;
+        sync_core_speed = false;
+    }
     return ScaleTimeoutNsFromGuest(timeout_ns, clock, sync_core_speed,
                                    f64(Settings::SpeedLimit()) * 0.01);
 }
