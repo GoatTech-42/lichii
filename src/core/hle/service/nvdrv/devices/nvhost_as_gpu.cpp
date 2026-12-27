@@ -809,6 +809,7 @@ NvResult nvhost_as_gpu::MapBufferEx(IoctlMapBufferEx& params) {
 
         if (alloc-- == allocation_map.begin() || size > alloc->second.size ||
             static_cast<u64>(params.offset - alloc->first) > alloc->second.size - size) {
+            nvmap.UnpinHandle(params.handle);
             ASSERT_MSG(false, "Cannot perform a fixed mapping into an unallocated region!");
             return NvResult::BadValue;
         }
