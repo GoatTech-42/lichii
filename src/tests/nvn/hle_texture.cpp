@@ -787,6 +787,44 @@ TEST_CASE("nvn hle texture: texel access tells the replay which guest bytes it w
     }
 }
 
+TEST_CASE("nvn hle texture: windowed subrect copies of 3, 6 and 12 byte texels", "[nvn]") {
+    constexpr u32 WIDTH = 32;
+    constexpr u32 HEIGHT = 16;
+    for (const u32 bpp : {3u, 6u, 12u}) {
+        std::vector<u8> linear(WIDTH * HEIGHT * bpp);
+        for (size_t i = 0; i < linear.size(); ++i) {
+            linear[i] = static_cast<u8>(i * 7 + (i >> 8));
+        }
+        std::vector<u8> whole(Tegra::Texture::CalculateSize(true, bpp, WIDTH, HEIGHT, 1, 0, 0));
+        Tegra::Texture::SwizzleTexture(whole, linear, bpp, WIDTH, HEIGHT, 1, 0, 0, 0, true);
+
+        // Rows 8 to 11 start at the second row of GOBs.
+        const u32 base = static_cast<u32>(whole.size() / 2);
+        std::vector<u8> patch(8 * 4 * bpp);
+        for (u32 row = 0; row < 4; ++row) {
+            std::memcpy(patch.data() + row * 8 * bpp, linear.data() + ((8 + row) * WIDTH + 1) * bpp,
+                        8 * bpp);
+        }
+        std::vector<u8> back(patch.size());
+        Tegra::Texture::UnswizzleSubrect(back, std::span<const u8>{whole}.subspan(base), bpp, WIDTH,
+                                         HEIGHT, 1, 1, 8, 8, 4, 0, 0, 8 * bpp, true, 0, base);
+        CHECK(back == patch);
+
+        std::vector<u8> written = whole;
+        const std::vector<u8> fill(patch.size(), 0xEE);
+        Tegra::Texture::SwizzleSubrect(std::span<u8>{written}.subspan(base), fill, bpp, WIDTH,
+                                       HEIGHT, 1, 1, 8, 8, 4, 0, 0, 8 * bpp, true, 0, base);
+        std::vector<u8> expected_linear = linear;
+        for (u32 row = 0; row < 4; ++row) {
+            std::memset(expected_linear.data() + ((8 + row) * WIDTH + 1) * bpp, 0xEE, 8 * bpp);
+        }
+        std::vector<u8> expected(whole.size());
+        Tegra::Texture::SwizzleTexture(expected, expected_linear, bpp, WIDTH, HEIGHT, 1, 0, 0, 0,
+                                       true);
+        CHECK(written == expected);
+    }
+}
+
 TEST_CASE("nvn hle texture: WriteTexels and ReadTexels on a block-linear texture", "[nvn]") {
     Rig rig;
     MakePool(rig);

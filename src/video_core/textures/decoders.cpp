@@ -291,6 +291,20 @@ void Swizzle(std::span<u8> output, std::span<const u8> input, u32 bytes_per_pixe
     }
 }
 
+/// The subrect copies move one element at a time, so a 3, 6 or 12 byte texel that straddles a
+/// 16 byte unit would be copied wrong. Copy those as several power of two elements instead.
+void SplitTexels(u32& bytes_per_pixel, u32& width, u32& origin_x, u32& extent_x) {
+    if (std::has_single_bit(bytes_per_pixel)) {
+        return;
+    }
+    const u32 element = bytes_per_pixel & (0U - bytes_per_pixel);
+    const u32 count = bytes_per_pixel / element;
+    bytes_per_pixel = element;
+    width *= count;
+    origin_x *= count;
+    extent_x *= count;
+}
+
 } // Anonymous namespace
 
 void UnswizzleTexture(std::span<u8> output, std::span<const u8> input, u32 bytes_per_pixel,
@@ -319,6 +333,7 @@ void SwizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes_p
                     u32 height, u32 depth, u32 origin_x, u32 origin_y, u32 extent_x, u32 extent_y,
                     u32 block_height, u32 block_depth, u32 pitch_linear, bool native_tiling,
                     u32 origin_z, u32 base_offset) {
+    SplitTexels(bytes_per_pixel, width, origin_x, extent_x);
     switch (bytes_per_pixel) {
 #define BPP_CASE(x)                                                                                \
     case x:                                                                                        \
@@ -344,6 +359,7 @@ void UnswizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes
                       u32 width, u32 height, u32 depth, u32 origin_x, u32 origin_y, u32 extent_x,
                       u32 extent_y, u32 block_height, u32 block_depth, u32 pitch_linear,
                       bool native_tiling, u32 origin_z, u32 base_offset) {
+    SplitTexels(bytes_per_pixel, width, origin_x, extent_x);
     switch (bytes_per_pixel) {
 #define BPP_CASE(x)                                                                                \
     case x:                                                                                        \
