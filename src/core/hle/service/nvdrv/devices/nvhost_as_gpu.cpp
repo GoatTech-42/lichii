@@ -720,8 +720,8 @@ NvResult nvhost_as_gpu::Remap(std::span<IoctlRemapEntry> entries) {
                 return NvResult::BadValue;
             }
 
-            const u64 handle_offset =
-                static_cast<u64>(entry.handle_offset_big_pages) << vm.big_page_size_bits;
+            const u64 handle_offset = static_cast<u64>(entry.handle_offset_big_pages)
+                                      << vm.big_page_size_bits;
             if (handle_offset > handle->aligned_size ||
                 size > handle->aligned_size - handle_offset) {
                 LOG_WARNING(Service_NVDRV, "Remap range is outside handle {}", entry.handle);
@@ -756,10 +756,10 @@ NvResult nvhost_as_gpu::MapBufferEx(IoctlMapBufferEx& params) {
     if ((params.flags & MappingFlags::Remap) != MappingFlags::None) {
         if (auto const it = mapping_map.find(params.offset); it != mapping_map.end()) {
             auto const mapping = it->second;
-            if (params.buffer_offset < 0 ||
-                static_cast<u64>(params.buffer_offset) > mapping.size ||
+            if (params.buffer_offset < 0 || static_cast<u64>(params.buffer_offset) > mapping.size ||
                 params.mapping_size > mapping.size - static_cast<u64>(params.buffer_offset)) {
-                LOG_WARNING(Service_NVDRV, "Remap range is outside the mapping: {:#x}", params.offset);
+                LOG_WARNING(Service_NVDRV, "Remap range is outside the mapping: {:#x}",
+                            params.offset);
                 return NvResult::BadValue;
             }
             if (mapping.size < params.mapping_size) {
@@ -807,9 +807,8 @@ NvResult nvhost_as_gpu::MapBufferEx(IoctlMapBufferEx& params) {
     if ((params.flags & MappingFlags::Fixed) != MappingFlags::None) {
         auto alloc{allocation_map.upper_bound(params.offset)};
 
-        if (alloc-- == allocation_map.begin() ||
-            size > alloc->second.size || static_cast<u64>(params.offset - alloc->first) >
-                                             alloc->second.size - size) {
+        if (alloc-- == allocation_map.begin() || size > alloc->second.size ||
+            static_cast<u64>(params.offset - alloc->first) > alloc->second.size - size) {
             ASSERT_MSG(false, "Cannot perform a fixed mapping into an unallocated region!");
             return NvResult::BadValue;
         }
