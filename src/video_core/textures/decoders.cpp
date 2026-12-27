@@ -180,11 +180,8 @@ void SwizzleImpl(std::span<u8> output, std::span<const u8> input, u32 width, u32
 template <bool TO_LINEAR, u32 BYTES_PER_PIXEL>
 void SwizzleSubrectImpl(std::span<u8> output, std::span<const u8> input, u32 width, u32 height,
                         u32 depth, u32 origin_x, u32 origin_y, u32 extent_x, u32 num_lines,
-                        u32 block_height, u32 block_depth, u32 pitch_linear, bool native_tiling) {
-    // The origin of the transformation can be configured here, leave it as zero as the current API
-    // doesn't expose it.
-    static constexpr u32 origin_z = 0;
-
+                        u32 block_height, u32 block_depth, u32 pitch_linear, bool native_tiling,
+                        u32 origin_z) {
     // We can configure here a custom pitch
     // As it's not exposed 'width * BYTES_PER_PIXEL' will be the expected pitch.
     const u32 pitch = pitch_linear;
@@ -199,14 +196,20 @@ void SwizzleSubrectImpl(std::span<u8> output, std::span<const u8> input, u32 wid
     const u32 block_depth_mask = (1U << block_depth) - 1;
     const u32 x_shift = GOB_SIZE_SHIFT + block_height + block_depth;
 
+    // No line of the surface is at such an origin, and the lines left in a slice would wrap.
+    if (origin_y >= height) {
+        return;
+    }
     u32 unprocessed_lines = num_lines;
     u32 extent_y = (std::min)(num_lines, height - origin_y);
     // Power of two pixels never straddle a 16-byte unit: copy each row in runs of whole units
     // (and the partial ones at its ends) from the unit table.
     constexpr bool unit_runs = std::has_single_bit(BYTES_PER_PIXEL);
     [[maybe_unused]] const auto unit_offsets = GobUnitOffsets(native_tiling);
+    // The linear side holds num_lines lines, one after another whichever slice they are in.
+    size_t slice_linear = 0;
 
-    for (u32 slice = 0; slice < depth; ++slice) {
+    for (u32 slice = 0; origin_z + slice < depth; ++slice) {
         const u32 z = slice + origin_z;
         const u32 offset_z = (z >> block_depth) * slice_size +
                              ((z & block_depth_mask) << (GOB_SIZE_SHIFT + block_height));
@@ -223,13 +226,13 @@ void SwizzleSubrectImpl(std::span<u8> output, std::span<const u8> input, u32 wid
                 const u32* const row_offsets = &unit_offsets[(y & (GOB_SIZE_Y - 1)) * 4];
                 const u32 x_begin = origin_x * BYTES_PER_PIXEL;
                 const u32 x_end = (origin_x + extent_x) * BYTES_PER_PIXEL;
-                const u32 row_linear = slice * pitch * height + line * pitch;
+                const size_t row_linear = slice_linear + size_t{line} * pitch;
                 for (u32 x = x_begin; x < x_end;) {
                     const u32 run = (std::min)(16 - (x & 15), x_end - x);
                     const u32 swizzled_offset = offset_z + offset_y +
                                                 ((x >> GOB_SIZE_X_SHIFT) << x_shift) +
                                                 row_offsets[(x >> 4) & 3] + (x & 15);
-                    const u32 unswizzled_offset = row_linear + (x - x_begin);
+                    const size_t unswizzled_offset = row_linear + (x - x_begin);
                     u8* const dst = &output[TO_LINEAR ? swizzled_offset : unswizzled_offset];
                     const u8* const src = &input[TO_LINEAR ? unswizzled_offset : swizzled_offset];
                     std::memcpy(dst, src, run);
@@ -247,8 +250,8 @@ void SwizzleSubrectImpl(std::span<u8> output, std::span<const u8> input, u32 wid
                 const u32 base_swizzled_offset = offset_z + offset_y + offset_x;
                 const u32 swizzled_offset = NativeGobOffset(base_swizzled_offset + (swizzled_x | swizzled_y), native_tiling);
 
-                const u32 unswizzled_offset =
-                    slice * pitch * height + line * pitch + column * BYTES_PER_PIXEL;
+                const size_t unswizzled_offset =
+                    slice_linear + size_t{line} * pitch + column * BYTES_PER_PIXEL;
 
                 u8* const dst = &output[TO_LINEAR ? swizzled_offset : unswizzled_offset];
                 const u8* const src = &input[TO_LINEAR ? unswizzled_offset : swizzled_offset];
@@ -257,6 +260,7 @@ void SwizzleSubrectImpl(std::span<u8> output, std::span<const u8> input, u32 wid
             }
         }
         unprocessed_lines -= lines_in_y;
+        slice_linear += size_t{lines_in_y} * pitch;
         if (unprocessed_lines == 0) {
             return;
         }
@@ -291,12 +295,13 @@ void Swizzle(std::span<u8> output, std::span<const u8> input, u32 bytes_per_pixe
 /// surface and that both buffers cover what SwizzleSubrectImpl will touch, so a bad extent
 /// cannot write or read outside them.
 bool SubrectInBounds(std::size_t swizzled_size, std::size_t linear_size, u32 bytes_per_pixel,
-                     u32 width, u32 height, u32 depth, u32 origin_x, u32 origin_y, u32 extent_x,
-                     u32 num_lines, u32 block_height, u32 block_depth, u32 pitch_linear) {
+                     u32 width, u32 height, u32 depth, u32 origin_x, u32 origin_y, u32 origin_z,
+                     u32 extent_x, u32 num_lines, u32 block_height, u32 block_depth,
+                     u32 pitch_linear) {
     if (block_height > 7 || block_depth > 7) {
         return false;
     }
-    if (extent_x == 0 || num_lines == 0 || depth == 0) {
+    if (extent_x == 0 || num_lines == 0 || origin_z >= depth) {
         return true; // nothing is copied
     }
     if (origin_y >= height || u64{origin_x} + extent_x > width) {
@@ -305,21 +310,18 @@ bool SubrectInBounds(std::size_t swizzled_size, std::size_t linear_size, u32 byt
     const auto align_up = [](u64 value, u32 shift) {
         return (value + (u64{1} << shift) - 1) >> shift << shift;
     };
+    // The impl copies up to height - origin_y lines per slice, from origin_z to the last slice.
+    const u64 lines_per_slice = (std::min<u64>)(num_lines, height - origin_y);
+    const u64 lines = (std::min<u64>)(num_lines, lines_per_slice * (depth - origin_z));
+    const u64 slices_end = origin_z + (lines + lines_per_slice - 1) / lines_per_slice;
     const u64 swizzled_needed = align_up(u64{width} * bytes_per_pixel, GOB_SIZE_X_SHIFT) *
                                 align_up(height, GOB_SIZE_Y_SHIFT + block_height) *
-                                align_up(depth, GOB_SIZE_Z_SHIFT + block_depth);
+                                align_up(slices_end, GOB_SIZE_Z_SHIFT + block_depth);
     if (swizzled_needed > swizzled_size) {
         return false;
     }
-    // The impl copies min(num_lines, height - origin_y) lines per slice until num_lines is used.
-    const u64 lines_per_slice = (std::min<u64>)(num_lines, height - origin_y);
-    const u64 slices_used = (u64{num_lines} + lines_per_slice - 1) / lines_per_slice;
-    // The impl stops after the last slice, so at most depth slices are touched.
-    const u64 last_slice = (std::min<u64>)(slices_used, depth) - 1;
-    const u64 lines_before = last_slice * lines_per_slice;
-    const u64 last_lines = (std::min<u64>)(u64{num_lines} - lines_before, lines_per_slice);
-    const u64 last_row = (last_slice * height + (last_lines - 1)) * pitch_linear;
-    const u64 linear_needed = last_row + u64{extent_x} * bytes_per_pixel;
+    // The linear side holds the copied rows one after another.
+    const u64 linear_needed = (lines - 1) * pitch_linear + u64{extent_x} * bytes_per_pixel;
     return linear_needed <= linear_size;
 }
 
@@ -349,10 +351,11 @@ void SwizzleTexture(std::span<u8> output, std::span<const u8> input, u32 bytes_p
 
 void SwizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes_per_pixel, u32 width,
                     u32 height, u32 depth, u32 origin_x, u32 origin_y, u32 extent_x, u32 extent_y,
-                    u32 block_height, u32 block_depth, u32 pitch_linear, bool native_tiling) {
+                    u32 block_height, u32 block_depth, u32 pitch_linear, bool native_tiling,
+                    u32 origin_z) {
     if (!SubrectInBounds(output.size(), input.size(), bytes_per_pixel, width, height, depth,
-                         origin_x, origin_y, extent_x, extent_y, block_height, block_depth,
-                         pitch_linear)) {
+                         origin_x, origin_y, origin_z, extent_x, extent_y, block_height,
+                         block_depth, pitch_linear)) {
         LOG_ERROR(HW_GPU, "SwizzleSubrect rectangle is outside its buffers");
         return;
     }
@@ -361,7 +364,7 @@ void SwizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes_p
     case x:                                                                                        \
         return SwizzleSubrectImpl<true, x>(output, input, width, height, depth, origin_x,          \
                                            origin_y, extent_x, extent_y, block_height,             \
-                                           block_depth, pitch_linear, native_tiling);
+                                           block_depth, pitch_linear, native_tiling, origin_z);
         BPP_CASE(1)
         BPP_CASE(2)
         BPP_CASE(3)
@@ -379,10 +382,11 @@ void SwizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes_p
 
 void UnswizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes_per_pixel,
                       u32 width, u32 height, u32 depth, u32 origin_x, u32 origin_y, u32 extent_x,
-                      u32 extent_y, u32 block_height, u32 block_depth, u32 pitch_linear, bool native_tiling) {
+                      u32 extent_y, u32 block_height, u32 block_depth, u32 pitch_linear,
+                      bool native_tiling, u32 origin_z) {
     if (!SubrectInBounds(input.size(), output.size(), bytes_per_pixel, width, height, depth,
-                         origin_x, origin_y, extent_x, extent_y, block_height, block_depth,
-                         pitch_linear)) {
+                         origin_x, origin_y, origin_z, extent_x, extent_y, block_height,
+                         block_depth, pitch_linear)) {
         LOG_ERROR(HW_GPU, "UnswizzleSubrect rectangle is outside its buffers");
         return;
     }
@@ -391,7 +395,7 @@ void UnswizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes
     case x:                                                                                        \
         return SwizzleSubrectImpl<false, x>(output, input, width, height, depth, origin_x,         \
                                             origin_y, extent_x, extent_y, block_height,            \
-                                            block_depth, pitch_linear, native_tiling);
+                                            block_depth, pitch_linear, native_tiling, origin_z);
         BPP_CASE(1)
         BPP_CASE(2)
         BPP_CASE(3)

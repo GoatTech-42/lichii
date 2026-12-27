@@ -103,3 +103,18 @@ TEST_CASE("Subrect copies skip rectangles that leave the surface", "[video_core]
         REQUIRE(Untouched(small));
     }
 }
+
+TEST_CASE("Subrect copies from a later slice need only the rows they copy", "[video_core]") {
+    const Surface s{.depth = 3};
+    const u32 pitch = s.width * s.bpp;
+    // 40 lines from slice 1: the 32 of that slice and 8 of the next, packed in the linear side.
+    constexpr u32 lines = 40;
+    std::vector<u8> linear(size_t{pitch} * lines, 1);
+    std::vector<u8> swizzled(s.SwizzledSize(), Sentinel);
+    SwizzleSubrect(swizzled, linear, s.bpp, s.width, s.height, s.depth, 0, 0, s.width, lines,
+                   s.block_height, s.block_depth, pitch, false, 1);
+    std::vector<u8> back(linear.size(), Sentinel);
+    UnswizzleSubrect(back, swizzled, s.bpp, s.width, s.height, s.depth, 0, 0, s.width, lines,
+                     s.block_height, s.block_depth, pitch, false, 1);
+    CHECK(back == linear);
+}
