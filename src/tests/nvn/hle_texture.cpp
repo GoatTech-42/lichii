@@ -804,7 +804,7 @@ TEST_CASE("nvn hle texture: WriteTexels uses the padded row of a sparse level", 
     Rig rig;
     MakePool(rig);
     constexpr u32 WIDTH = 160;
-    constexpr u32 HEIGHT = 128;
+    constexpr u32 HEIGHT = 256;
     const TexSpec spec{.flags = FLAG_SPARSE, .width = WIDTH, .height = HEIGHT, .levels = 1};
     REQUIRE(MakeTexture(rig, TEXTURE, BUILDER, spec, 0x10000) == 1);
     const u64 storage = Rig::STORAGE + 0x10000;
@@ -815,13 +815,14 @@ TEST_CASE("nvn hle texture: WriteTexels uses the padded row of a sparse level", 
     u32 tile_d = 0;
     Vulkan::Nvn::TextureLevelTiles(layout_desc, 0, tile_h, tile_d);
 
-    rig.memory.Put(REGION, std::array<s32, 6>{20, 10, 0, 8, 4, 1});
+    // The second row of blocks, where the row stride places the rectangle.
+    rig.memory.Put(REGION, std::array<s32, 6>{20, 138, 0, 8, 4, 1});
     const std::vector<u8> patch(8 * 4 * 4, 0xEE);
     REQUIRE(rig.memory.Write(DATA, patch.data(), patch.size()));
     rig.Call("nvnTextureWriteTexels", {I(TEXTURE), I(0), I(REGION), I(DATA)});
 
     std::vector<u8> linear(size_t{padded} * HEIGHT * 4, 0);
-    for (u32 y = 10; y < 14; ++y) {
+    for (u32 y = 138; y < 142; ++y) {
         std::memset(linear.data() + (y * padded + 20) * 4, 0xEE, 8 * 4);
     }
     std::vector<u8> expected(
