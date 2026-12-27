@@ -57,7 +57,8 @@ inline bool FilterMatches(const QString& filter, const QStandardItem* item) {
 
     // Digits stay, so a numeric title such as "2048" is still found by name.
     const auto norm_filter = sluggify(filter).trimmed();
-    // Compare the program id with the raw query, and only when all of it is hexadecimal, so a name like "mario" never matches ids.
+    // Compare the program id with the raw query, and only when all of it is hexadecimal, so a name
+    // like "mario" never matches ids.
     const auto id_filter = filter.trimmed().toLower();
     static const QRegularExpression hex_only(QStringLiteral("\\A[0-9a-f]+\\z"));
     const auto program_id = item->data(GameListItemPath::ProgramIdRole).toULongLong();
