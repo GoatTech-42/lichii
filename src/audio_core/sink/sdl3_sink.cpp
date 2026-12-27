@@ -13,8 +13,8 @@
 #include <SDL3/SDL.h>
 
 #include "audio_core/common/common.h"
-#include "audio_core/sink/silent_input_stream.h"
 #include "audio_core/sink/sdl3_sink.h"
+#include "audio_core/sink/silent_input_stream.h"
 #include "audio_core/sink/sink_stream.h"
 #include "common/logging.h"
 #include "common/polyfill_thread.h"
