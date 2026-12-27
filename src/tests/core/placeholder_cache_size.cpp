@@ -7,7 +7,7 @@
 #include "core/file_sys/vfs/vfs_real.h"
 #include "tests/common/temp_dir.h"
 
-TEST_CASE("PlaceholderCache refuses a size over the ceiling", "[core][vfs]") {
+TEST_CASE("PlaceholderCache refuses a size over the free space", "[core][vfs]") {
     const Tests::TempDir temp{"lichii-placeholder-size"};
     FileSys::RealVfsFilesystem real;
     const auto root = real.OpenDirectory(Common::FS::PathToUTF8String(temp.Path()),
@@ -15,11 +15,12 @@ TEST_CASE("PlaceholderCache refuses a size over the ceiling", "[core][vfs]") {
     REQUIRE(root);
     const FileSys::PlaceholderCache cache{root};
 
-    constexpr u64 GiB = 1ULL << 30;
+    // Far more than any test machine has free.
+    constexpr u64 TooBig = 1ULL << 62;
 
     FileSys::NcaID too_big{};
     too_big.fill(0x11);
-    CHECK_FALSE(cache.Create(too_big, 17 * GiB));
+    CHECK_FALSE(cache.Create(too_big, TooBig));
     CHECK_FALSE(cache.Create(too_big, ~0ULL));
     // A refused create leaves no file behind.
     CHECK_FALSE(cache.Exists(too_big));
@@ -29,7 +30,7 @@ TEST_CASE("PlaceholderCache refuses a size over the ceiling", "[core][vfs]") {
     REQUIRE(cache.Create(id, 16));
     CHECK(cache.Size(id) == 16);
 
-    CHECK_FALSE(cache.SetSize(id, 17 * GiB));
+    CHECK_FALSE(cache.SetSize(id, TooBig));
     CHECK_FALSE(cache.SetSize(id, ~0ULL));
     CHECK(cache.Size(id) == 16);
 
