@@ -53,8 +53,9 @@ constexpr std::array Splatoon3Files{"summary.yml",    "base.pack.zs.enc", "bh.pa
 
 std::mutex install_mutex;
 
-// Long enough for another process to finish writing a package it holds the lock for.
-constexpr std::chrono::seconds InstallLockWait{30};
+// Long enough for another process to finish writing a package it holds the lock for, and short
+// enough to stay inside the 15 seconds PrepareForGame gives the whole update before boot.
+constexpr std::chrono::seconds InstallLockWait{5};
 
 u16 Read16(std::span<const u8> data, std::size_t offset) {
     if (offset > data.size() || data.size() - offset < 2) {
