@@ -5,13 +5,14 @@
 
 namespace InputCommon::TasInput {
 
-/// Largest number of frames a single TAS script line may pad (about 5 days at 60 fps).
+/// Largest frame number a TAS script may jump to (about 6 days at 60 fps).
 inline constexpr long long MaxTasFrames = 1LL << 25;
 
-/// Whether a script line that jumps from frame_no to num_frames is acceptable. A line that
-/// jumps backwards pads nothing and is always accepted.
+/// Whether a script line that jumps from frame_no to num_frames is acceptable. The limit is on
+/// the frame number itself, so several jumps can't add up past it. A line that jumps backwards
+/// pads nothing and is always accepted.
 constexpr bool IsTasFrameJumpAllowed(long long frame_no, long long num_frames) {
-    return num_frames <= frame_no || num_frames - frame_no <= MaxTasFrames;
+    return num_frames <= frame_no || num_frames <= MaxTasFrames;
 }
 
 } // namespace InputCommon::TasInput

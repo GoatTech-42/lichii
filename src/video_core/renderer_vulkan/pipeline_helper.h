@@ -16,6 +16,7 @@
 
 #include "common/cityhash.h"
 #include "common/common_types.h"
+#include "common/settings.h"
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/shader_info.h"
 #include "video_core/renderer_vulkan/vk_texture_cache.h"
@@ -390,7 +391,14 @@ public:
         uses_mesh |= (stage & (VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT)) != 0;
 
         Add(VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, stage, info.constant_buffer_descriptors);
-        Add(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, stage, info.storage_buffers_descriptors);
+        if (info.storage_buffer_array) {
+            const u32 count = Shader::NumDescriptors(info.storage_buffers_descriptors);
+            AddBinding(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, stage, count);
+            // The bindings after the array keep their numbers
+            binding += count - 1;
+        } else {
+            Add(VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, stage, info.storage_buffers_descriptors);
+        }
         Add(VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, stage, info.texture_buffer_descriptors);
         Add(VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, stage, info.image_buffer_descriptors);
         if (separate_arrays && StageSeparatesTextureArrays(stage)) {
@@ -434,27 +442,30 @@ private:
 
     template <typename Descriptors>
     void Add(VkDescriptorType type, VkShaderStageFlags stage, const Descriptors& descriptors) {
-        const size_t num{descriptors.size()};
-        for (size_t i = 0; i < num; ++i) {
-            bindings.push_back({
-                .binding = binding,
-                .descriptorType = type,
-                .descriptorCount = descriptors[i].count,
-                .stageFlags = stage,
-                .pImmutableSamplers = nullptr,
-            });
-            entries.push_back({
-                .dstBinding = binding,
-                .dstArrayElement = 0,
-                .descriptorCount = descriptors[i].count,
-                .descriptorType = type,
-                .offset = offset,
-                .stride = sizeof(DescriptorUpdateEntry),
-            });
-            ++binding;
-            num_descriptors += descriptors[i].count;
-            offset += sizeof(DescriptorUpdateEntry) * descriptors[i].count;
+        for (const auto& desc : descriptors) {
+            AddBinding(type, stage, desc.count);
         }
+    }
+
+    void AddBinding(VkDescriptorType type, VkShaderStageFlags stage, u32 count) {
+        bindings.push_back({
+            .binding = binding,
+            .descriptorType = type,
+            .descriptorCount = count,
+            .stageFlags = stage,
+            .pImmutableSamplers = nullptr,
+        });
+        entries.push_back({
+            .dstBinding = binding,
+            .dstArrayElement = 0,
+            .descriptorCount = count,
+            .descriptorType = type,
+            .offset = offset,
+            .stride = sizeof(DescriptorUpdateEntry),
+        });
+        ++binding;
+        num_descriptors += count;
+        offset += sizeof(DescriptorUpdateEntry) * count;
     }
 
     const Device* device{};
@@ -587,25 +598,29 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
     const u32 num_image_buffers = Shader::NumDescriptors(info.image_buffer_descriptors);
     views += num_texture_buffers;
     views += num_image_buffers;
+    // Not whether the render targets are scaled: unscaled targets sample scaled images too.
+    const bool rescaling_active = Settings::values.resolution_info.active;
     using SampledEntry = SampledDescriptorMemo::Entry;
     for (const auto& desc : info.texture_descriptors) {
         bool is_rescaled{};
         const auto resolve = [&](VideoCommon::ImageViewId image_view_id,
                                  VideoCommon::SamplerId sampler_id) -> SampledEntry {
+            ImageView* image_view{&texture_cache.GetImageView(image_view_id)};
             if (desc.is_depth && image_view_id != VideoCommon::NULL_IMAGE_VIEW_ID &&
-                IsUncomparable(texture_cache.GetImageView(image_view_id),
-                               desc.handle_program != ~0U)) {
-                image_view_id = VideoCommon::NULL_IMAGE_VIEW_ID;
+                IsUncomparable(*image_view, desc.handle_program != ~0U)) {
+                image_view = &texture_cache.GetImageView(VideoCommon::NULL_IMAGE_VIEW_ID);
             }
-            ImageView& image_view{texture_cache.GetImageView(image_view_id)};
-            VkImageView vk_image_view{image_view.Handle(desc.type)};
+            VkImageView vk_image_view{image_view->Handle(desc.type)};
             if (vk_image_view == VK_NULL_HANDLE) {
-                const VkImageView null_image_view{texture_cache.GetImageView(VideoCommon::NULL_IMAGE_VIEW_ID).Handle(desc.type)};
-                if (null_image_view != VK_NULL_HANDLE) vk_image_view = null_image_view;
+                const VkImageView null_image_view{
+                    texture_cache.GetImageView(VideoCommon::NULL_IMAGE_VIEW_ID).Handle(desc.type)};
+                if (null_image_view != VK_NULL_HANDLE) {
+                    vk_image_view = null_image_view;
+                }
             }
             Sampler& sampler{texture_cache.GetSampler(sampler_id)};
-            return {vk_image_view, sampler.HandleFor(image_view, desc.is_depth),
-                    texture_cache.IsRescaling(image_view)};
+            return {vk_image_view, sampler.HandleFor(*image_view, desc.is_depth),
+                    rescaling_active && texture_cache.IsRescaling(*image_view)};
         };
         if (Shader::IsSeparateTextureArray(desc)) {
             const bool stable_samplers = texture_cache.GetRuntime().OcarinaFsrLodBias() == 0.0f;
@@ -750,8 +765,9 @@ inline void PushImageDescriptors(TextureCache& texture_cache,
                 texture_cache.MarkStorageWrite(image_view_id);
             }
             guest_descriptor_queue.AddImage(vk_image_view);
-            const bool element_rescaled{texture_cache.IsRescaling(image_view)};
-            is_rescaled |= element_rescaled;
+            if (rescaling_active) {
+                is_rescaled |= texture_cache.IsRescaling(image_view);
+            }
         }
         rescaling.PushImage(is_rescaled);
     }
