@@ -117,16 +117,18 @@ static void DecryptSharedFont(const std::span<u32 const> input, std::span<u8> ou
 }
 
 void DecryptSharedFontToTTF(const std::vector<u32>& input, std::vector<u8>& output) {
-    ASSERT_MSG(input[0] == EXPECTED_MAGIC, "Failed to derive key, unexpected magic number");
+    // Check the size before the magic: the file may hold fewer than two
+    // words, and a soft assert would still read input[0] past the end.
     if (input.size() < 2) {
         LOG_ERROR(Service_NS, "Input font is empty");
         return;
     }
+    ASSERT_MSG(input[0] == EXPECTED_MAGIC, "Failed to derive key, unexpected magic number");
     const u32 KEY = input[0] ^ EXPECTED_RESULT; // Derive key using an inverse xor
-    std::vector<u32> transformed_font(input.size());
+    std::vector<u32> transformed_font(input.size() - 2);
     // TODO(ogniK): Figure out a better way to do this
-    std::transform(input.begin(), input.end(), transformed_font.begin(), [&KEY](u32 font_data) { return Common::swap32(font_data ^ KEY); });
-    std::memcpy(output.data(), transformed_font.data() + 2, (transformed_font.size() - 2) * sizeof(u32));
+    std::transform(input.begin() + 2, input.end(), transformed_font.begin(), [&KEY](u32 font_data) { return Common::swap32(font_data ^ KEY); });
+    std::memcpy(output.data(), transformed_font.data(), transformed_font.size() * sizeof(u32));
 }
 
 void EncryptSharedFont(const std::vector<u32>& input, std::vector<u8>& output, std::size_t& offset) {
@@ -243,29 +245,25 @@ IPlatformServiceManager::IPlatformServiceManager(Core::System& system_, const ch
         if (isolated_system_data) {
             font_fp = isolated_system_data->OpenFile(GetFontAsset(font.first), font.second);
         } else {
-            FileSys::VirtualFile romfs;
+            const auto open_font = [&](const FileSys::VirtualFile& romfs) -> FileSys::VirtualFile {
+                const auto extracted_romfs = romfs ? FileSys::ExtractRomFS(romfs) : nullptr;
+                return extracted_romfs ? extracted_romfs->GetFile(font.second) : nullptr;
+            };
             const auto nca =
                 nand->GetEntry(static_cast<u64>(font.first), FileSys::ContentRecordType::Data);
             if (nca) {
-                romfs = nca->GetRomFS();
+                font_fp = open_font(nca->GetRomFS());
+                if (!font_fp) {
+                    LOG_WARNING(Service_NS,
+                                "Cannot read \"{}\" from the installed {:016X}, using the "
+                                "built-in font",
+                                font.second, font.first);
+                }
             }
-
-            if (!romfs) {
-                romfs =
-                    FileSys::SystemArchive::SynthesizeSystemArchive(static_cast<u64>(font.first));
+            if (!font_fp) {
+                font_fp = open_font(
+                    FileSys::SystemArchive::SynthesizeSystemArchive(static_cast<u64>(font.first)));
             }
-
-            if (!romfs) {
-                LOG_ERROR(Service_NS, "Failed to find or synthesize {:016X}! Skipping", font.first);
-                continue;
-            }
-
-            const auto extracted_romfs = FileSys::ExtractRomFS(romfs);
-            if (!extracted_romfs) {
-                LOG_ERROR(Service_NS, "Failed to extract RomFS for {:016X}! Skipping", font.first);
-                continue;
-            }
-            font_fp = extracted_romfs->GetFile(font.second);
         }
         if (!font_fp) {
             LOG_ERROR(Service_NS, "{} font file not found: \"{}\"",

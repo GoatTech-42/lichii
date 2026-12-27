@@ -14,6 +14,7 @@
 #include "video_core/texture_cache/formatter.h"
 #include "video_core/texture_cache/image_base.h"
 #include "video_core/texture_cache/image_view_info.h"
+#include "video_core/texture_cache/samples_helper.h"
 #include "video_core/texture_cache/util.h"
 
 namespace VideoCommon {
@@ -23,7 +24,7 @@ using VideoCore::Surface::DefaultBlockWidth;
 
 namespace {
 /// Returns the base layer and mip level offset
-[[nodiscard]] std::pair<s32, s32> LayerMipOffset(s32 diff, u32 layer_stride) {
+[[nodiscard]] std::pair<u64, u64> LayerMipOffset(u64 diff, u32 layer_stride) {
     if (layer_stride == 0) {
         return {0, diff};
     } else {
@@ -81,21 +82,21 @@ std::optional<SubresourceBase> ImageBase::TryFindBase(GPUVAddr other_addr) const
         // Subresource address can't be lower than the base
         return std::nullopt;
     }
-    const u32 diff = static_cast<u32>(other_addr - gpu_addr);
-    if (diff > guest_size_bytes) {
+    const u64 diff = other_addr - gpu_addr;
+    if (diff >= guest_size_bytes) {
         // This can happen when two CPU addresses are used for different GPU addresses
         return std::nullopt;
     }
     if (info.type != ImageType::e3D) {
         const auto [layer, mip_offset] = LayerMipOffset(diff, info.layer_stride);
         const auto end = mip_level_offsets.begin() + info.resources.levels;
-        const auto it = std::find(mip_level_offsets.begin(), end, static_cast<u32>(mip_offset));
-        if (layer > info.resources.layers || it == end) {
+        const auto it = std::find(mip_level_offsets.begin(), end, mip_offset);
+        if (layer >= static_cast<u64>(info.resources.layers) || it == end) {
             return std::nullopt;
         }
         return SubresourceBase{
             .level = static_cast<s32>(std::distance(mip_level_offsets.begin(), it)),
-            .layer = layer,
+            .layer = static_cast<s32>(layer),
         };
     } else {
         // TODO: Consider using binary_search after a threshold
@@ -177,7 +178,6 @@ bool HoldsStorageWrites(const ImageBase& image, const SubresourceRange& range) n
 }
 
 bool AddImageAlias(ImageBase& lhs, ImageBase& rhs, ImageId lhs_id, ImageId rhs_id) {
-    static constexpr auto OPTIONS = RelaxedOptions::Size | RelaxedOptions::Format;
     ASSERT(lhs.info.type == rhs.info.type);
     std::optional<SubresourceBase> base;
     if (lhs.info.type == ImageType::Linear) {
@@ -186,7 +186,8 @@ bool AddImageAlias(ImageBase& lhs, ImageBase& rhs, ImageId lhs_id, ImageId rhs_i
         // We are passing relaxed formats as an option, having broken views/bgr or not won't matter
         static constexpr bool broken_views = false;
         static constexpr bool native_bgr = true;
-        base = FindSubresource(rhs.info, lhs, rhs.gpu_addr, OPTIONS, broken_views, native_bgr);
+        base = FindSubresource(rhs.info, lhs, rhs.gpu_addr, AliasOptions(lhs.info, rhs.info),
+                               broken_views, native_bgr);
     }
     if (!base) {
         LOG_ERROR(HW_GPU, "Image alias should have been flipped");
@@ -229,7 +230,20 @@ bool AddImageAlias(ImageBase& lhs, ImageBase& rhs, ImageId lhs_id, ImageId rhs_i
             .height = (std::min)(lhs_size.height, rhs_size.height),
             .depth = (std::min)(lhs_size.depth, rhs_size.depth),
         };
-        if (copy_size.width == 0 || copy_size.height == 0) {
+        // Copies between sample counts are draws: their extent counts the destination's pixels.
+        const auto pixels = [&](const ImageInfo& dst) {
+            const bool converts = lhs.info.num_samples != rhs.info.num_samples;
+            const auto [samples_x, samples_y] = SamplesLog2(converts ? dst.num_samples : 1);
+            return Extent3D{
+                .width = copy_size.width >> samples_x,
+                .height = copy_size.height >> samples_y,
+                .depth = copy_size.depth,
+            };
+        };
+        const Extent3D to_lhs_size = pixels(lhs.info);
+        const Extent3D to_rhs_size = pixels(rhs.info);
+        if (to_lhs_size.width == 0 || to_lhs_size.height == 0 || to_rhs_size.width == 0 ||
+            to_rhs_size.height == 0) {
             LOG_WARNING(HW_GPU, "Copy size is smaller than block size. Mip cannot be aliased.");
             continue;
         }
@@ -255,14 +269,14 @@ bool AddImageAlias(ImageBase& lhs, ImageBase& rhs, ImageId lhs_id, ImageId rhs_i
             .dst_subresource = rhs_subresource,
             .src_offset = lhs_offset,
             .dst_offset = rhs_offset,
-            .extent = copy_size,
+            .extent = to_lhs_size,
         });
         [[maybe_unused]] const ImageCopy& to_rhs_copy = rhs_alias.copies.emplace_back(ImageCopy{
             .src_subresource = rhs_subresource,
             .dst_subresource = lhs_subresource,
             .src_offset = rhs_offset,
             .dst_offset = lhs_offset,
-            .extent = copy_size,
+            .extent = to_rhs_size,
         });
         ASSERT_MSG(ValidateCopy(to_lhs_copy, lhs.info, rhs.info), "Invalid RHS to LHS copy");
         ASSERT_MSG(ValidateCopy(to_rhs_copy, rhs.info, lhs.info), "Invalid LHS to RHS copy");

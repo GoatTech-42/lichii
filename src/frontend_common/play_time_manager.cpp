@@ -7,7 +7,6 @@
 #include "common/fs/fs.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
-#include "common/settings.h"
 #include "common/thread.h"
 #include "core/hle/service/acc/profile_manager.h"
 #include "play_time_manager.h"
@@ -125,8 +124,13 @@ PlayTimeManager::PlayTimeManager() : running_program_id() {
 }
 
 PlayTimeManager::~PlayTimeManager() {
+    // Only an instance that changed the database saves it here. pdm:qry keeps one that reads the
+    // file at boot and never changes it; saving that one when the services close wrote the boot
+    // time play times over the session the frontend's instance had just saved.
     std::scoped_lock lock{save_mutex};
-    Save();
+    if (modified) {
+        Save();
+    }
 }
 
 void PlayTimeManager::SetProgramId(u64 program_id) {
@@ -164,6 +168,7 @@ void PlayTimeManager::AutoTimestamp(std::stop_token stop_token) {
             std::scoped_lock database_lock{database_mutex};
             database[running_program_id] += GetDuration();
         }
+        modified = true;
         Save();
     }
 }
@@ -195,6 +200,7 @@ void PlayTimeManager::SetPlayTime(u64 program_id, u64 play_time) {
         std::scoped_lock database_lock{database_mutex};
         database[program_id] = play_time;
     }
+    modified = true;
     Save();
 }
 
@@ -204,6 +210,7 @@ void PlayTimeManager::ResetProgramPlayTime(u64 program_id) {
         std::scoped_lock database_lock{database_mutex};
         database.erase(program_id);
     }
+    modified = true;
     Save();
 }
 

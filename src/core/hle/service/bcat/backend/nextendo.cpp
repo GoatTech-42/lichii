@@ -429,7 +429,8 @@ Outcome Update(u64 title_id, const fs::path& target, const Fetch& fetch) {
         std::error_code ec;
         fs::create_directories(target.parent_path(), ec);
         const Common::FS::FileLock recovery_lock{InstallLockPath(target), InstallLockWait};
-        if (recovery_lock.Held()) {
+        // A lock that can't be opened or locked (some network drives) doesn't block recovery.
+        if (!recovery_lock.Busy()) {
             RecoverInterrupted(target);
         }
     }
@@ -466,7 +467,9 @@ Outcome Update(u64 title_id, const fs::path& target, const Fetch& fetch) {
         std::error_code ec;
         fs::create_directories(target.parent_path(), ec);
         const Common::FS::FileLock install_lock{InstallLockPath(target), InstallLockWait};
-        if (!install_lock.Held()) {
+        // Only another holder stops the install. Where the lock file can't be opened or locked,
+        // install without it, as before.
+        if (install_lock.Busy()) {
             LOG_WARNING(Service_BCAT,
                         "Nextendo BCAT: {:016X}: another Lichii is installing this package, "
                         "keeping the local cache",

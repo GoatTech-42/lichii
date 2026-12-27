@@ -19,6 +19,16 @@ ProgramMetadata::ProgramMetadata() = default;
 
 ProgramMetadata::~ProgramMetadata() = default;
 
+std::optional<u64> ProgramMetadata::ReadSwitch2ProgramId(const VirtualDir& exefs) {
+    const auto npdm = exefs != nullptr ? exefs->GetFile("main.npdm") : nullptr;
+    ProgramMetadata metadata;
+    if (npdm == nullptr || metadata.Load(npdm) != Loader::ResultStatus::Success ||
+        !metadata.IsSwitch2()) {
+        return std::nullopt;
+    }
+    return metadata.GetTitleID();
+}
+
 Loader::ResultStatus ProgramMetadata::Load(VirtualFile file) {
     const std::size_t total_size = file->GetSize();
     if (total_size < sizeof(Header)) {
@@ -35,7 +45,8 @@ Loader::ResultStatus ProgramMetadata::Load(VirtualFile file) {
 
     // Switch 2 ACID blocks have a 0x300-byte signature/key area instead of 0x200, so the
     // header starts 0x100 bytes later. Offsets inside the header are unchanged.
-    if (std::memcmp(acid_header.magic.data(), "ACID", 4) != 0) {
+    const bool switch2 = std::memcmp(acid_header.magic.data(), "ACID", 4) != 0;
+    if (switch2) {
         constexpr std::size_t acid_sig_size_v1 = 0x200;
         constexpr std::size_t acid_sig_size_v2 = 0x300;
         constexpr std::size_t acid_body_size = sizeof(AcidHeader) - acid_sig_size_v1;
@@ -46,7 +57,6 @@ Loader::ResultStatus ProgramMetadata::Load(VirtualFile file) {
             return Loader::ResultStatus::ErrorBadACIDHeader;
         }
         LOG_INFO(Loader, "NPDM uses the Switch 2 ACID layout");
-        is_switch2 = true;
     }
 
     if (sizeof(AciHeader) != file->ReadObject(&aci_header, npdm_header.aci_offset)) {
@@ -121,10 +131,14 @@ Loader::ResultStatus ProgramMetadata::Load(VirtualFile file) {
     }
 
     // The capabilities are whole words, and the region must lie in the file before it is
-    // allocated: kac_size comes from the file.
+    // allocated: kac_size comes from the file. A file's size can be a claim too (a container
+    // entry, or a decoded size, larger than the bytes behind it), so the region must also be no
+    // larger than a real NPDM can be, and be held by the file.
     const u64 read_size = aci_header.kac_size / sizeof(u32) * sizeof(u32);
     const u64 read_offset = u64{npdm_header.aci_offset} + aci_header.kac_offset;
-    if (read_offset > total_size || read_size > total_size - read_offset) {
+    if (read_offset > total_size || read_size > total_size - read_offset ||
+        read_size > MaxKernelCapabilityBytes ||
+        file->GetHeldSizeInRange(read_offset, read_size) < read_size) {
         return Loader::ResultStatus::ErrorBadKernelCapabilityDescriptors;
     }
     aci_kernel_capabilities.resize(read_size / sizeof(u32));
@@ -132,6 +146,7 @@ Loader::ResultStatus ProgramMetadata::Load(VirtualFile file) {
         return Loader::ResultStatus::ErrorBadKernelCapabilityDescriptors;
     }
 
+    is_switch2 = switch2;
     return Loader::ResultStatus::Success;
 }
 

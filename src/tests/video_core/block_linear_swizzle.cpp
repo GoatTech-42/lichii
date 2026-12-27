@@ -131,7 +131,8 @@ struct Subrect {
     u32 pitch;
 };
 
-// SwizzleSubrect: the lines start at origin_y in each slice and continue into the next one.
+// SwizzleSubrect: the lines start at origin_y in each slice and continue into the next one. In
+// linear memory they are one after another, so the source holds no more than them.
 void CheckSubrect(const Layout& layout, const Subrect& rect, bool native) {
     INFO("width " << layout.width << " height " << layout.height << " depth " << layout.depth
                   << " bpp " << layout.bpp << " block height " << layout.block_height
@@ -140,10 +141,11 @@ void CheckSubrect(const Layout& layout, const Subrect& rect, bool native) {
                   << " pitch " << rect.pitch << " native " << native);
     const size_t guest_bytes = GuestBytes(layout);
     const std::vector<u8> source =
-        RandomBytes(size_t{rect.pitch} * layout.height * layout.depth, rect.extent_x * 7 + 3);
+        RandomBytes(size_t{rect.pitch} * rect.lines, rect.extent_x * 7 + 3);
     std::vector<u8> swizzled(guest_bytes, 0x5a);
     std::vector<u8> expected(guest_bytes, 0x5a);
     u32 remaining = rect.lines;
+    size_t first_line = 0;
     const u32 lines_per_slice = (std::min)(rect.lines, layout.height - rect.origin_y);
     for (u32 z = 0; z < layout.depth && remaining != 0; ++z) {
         const u32 lines = (std::min)(remaining, lines_per_slice);
@@ -151,10 +153,11 @@ void CheckSubrect(const Layout& layout, const Subrect& rect, bool native) {
             for (u32 x = 0; x < rect.extent_x * layout.bpp; ++x) {
                 expected[BlockLinearOffset(layout, rect.origin_x * layout.bpp + x,
                                            rect.origin_y + line, z, native)] =
-                    source[(size_t{z} * layout.height + line) * rect.pitch + x];
+                    source[(first_line + line) * rect.pitch + x];
             }
         }
         remaining -= lines;
+        first_line += lines;
     }
     SwizzleSubrect(swizzled, source, layout.bpp, layout.width, layout.height, layout.depth,
                    rect.origin_x, rect.origin_y, rect.extent_x, rect.lines, layout.block_height,
@@ -254,6 +257,26 @@ TEST_CASE("Block linear unswizzle microbenchmark", "[.block_linear_swizzle_bench
         const double seconds =
             std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
         std::printf("1024x1024 RGBA8 unswizzle%s: %.3f ms, %.2f GB/s\n",
+                    native ? " (native tiling)" : "", seconds * 1e3 / iterations,
+                    LinearBytes(layout) * iterations / seconds / 1e9);
+    }
+}
+
+TEST_CASE("Block linear swizzle microbenchmark", "[.block_linear_swizzle_benchmark]") {
+    // A render target written back to guest memory: 2560x1440, 8 bytes a pixel, 16-GOB blocks.
+    const Layout layout{2560, 1440, 1, 8, 4, 0, 0};
+    const std::vector<u8> linear = RandomBytes(LinearBytes(layout), 3);
+    std::vector<u8> guest(GuestBytes(layout));
+    for (const bool native : {false, true}) {
+        constexpr int iterations = 20;
+        const auto start = std::chrono::steady_clock::now();
+        for (int i = 0; i < iterations; ++i) {
+            SwizzleTexture(guest, linear, layout.bpp, layout.width, layout.height, 1,
+                           layout.block_height, 0, 0, native);
+        }
+        const double seconds =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+        std::printf("2560x1440 RGBA16F swizzle%s: %.3f ms, %.2f GB/s\n",
                     native ? " (native tiling)" : "", seconds * 1e3 / iterations,
                     LinearBytes(layout) * iterations / seconds / 1e9);
     }

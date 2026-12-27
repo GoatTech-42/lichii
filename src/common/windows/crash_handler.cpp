@@ -15,6 +15,7 @@
 
 #include <dbghelp.h>
 
+#include "common/crash_record.h"
 #include "common/logging.h"
 #include "common/windows/crash_handler.h"
 
@@ -110,6 +111,14 @@ void Report(EXCEPTION_POINTERS* pointers, const char* fail_fast) {
                   thread_name, stack);
     }
 
+    char code[16];
+    std::snprintf(code, sizeof(code), "0x%08lx", pointers->ExceptionRecord->ExceptionCode);
+    const USHORT from = first < count ? first : 0;
+    CrashRecord::Write({.kind = CrashRecord::Kind::Crash,
+                        .code = fail_fast ? fail_fast : code,
+                        .thread = thread_name,
+                        .frames = {frames + from, static_cast<std::size_t>(count - from)}});
+
     if (!write_dump) {
         return;
     }
@@ -119,8 +128,10 @@ void Report(EXCEPTION_POINTERS* pointers, const char* fail_fast) {
         return;
     }
     MINIDUMP_EXCEPTION_INFORMATION information{GetCurrentThreadId(), pointers, FALSE};
-    const BOOL written = write_dump(GetCurrentProcess(), GetCurrentProcessId(), file,
-                                    MiniDumpWithThreadInfo, &information, nullptr, nullptr);
+    const BOOL written = write_dump(
+        GetCurrentProcess(), GetCurrentProcessId(), file,
+        static_cast<MINIDUMP_TYPE>(MiniDumpWithThreadInfo | MiniDumpWithUnloadedModules),
+        &information, nullptr, nullptr);
     const DWORD error = written ? 0 : GetLastError();
     CloseHandle(file);
     LOG_CRASH("Host crash: minidump of process {} {} ({:#x})", GetCurrentProcessId(),

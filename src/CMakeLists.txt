@@ -6,6 +6,17 @@
 # Enable modules to include each other's files
 include_directories(.)
 
+# Extra compiler options scoped strictly to Lichii's own targets (including dynarmic) so CI can
+# apply ThinLTO, PGO, and embedded debug symbols to src/ without compiling bundled third-party
+# externals into bitcode or emitting thousands of external PGO warnings. Appended directly to
+# directory-scoped CMAKE_{C,CXX}_FLAGS rather than add_compile_options so repeated flags like
+# multiple `-mllvm <arg>` pairs are never deduplicated by CMake.
+set(LICHII_SRC_COMPILE_OPTIONS "" CACHE STRING "Extra C/C++ compile options applied only to src/ targets")
+if (LICHII_SRC_COMPILE_OPTIONS)
+    set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} ${LICHII_SRC_COMPILE_OPTIONS}")
+    set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${LICHII_SRC_COMPILE_OPTIONS}")
+endif()
+
 # Dynarmic
 if ((ARCHITECTURE_x86_64 OR ARCHITECTURE_arm64 OR ARCHITECTURE_riscv64 OR ARCHITECTURE_loongarch64) AND NOT LICHII_STATIC_ROOM)
     add_subdirectory(dynarmic)
@@ -170,9 +181,13 @@ else()
     if (NOT MSVC)
         add_compile_options(
             $<$<COMPILE_LANGUAGE:C,CXX>:-fwrapv>
-            $<$<COMPILE_LANGUAGE:C,CXX>:-pipe>
-            # Disable RTTI (C++ only)
-            $<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>)
+            $<$<COMPILE_LANGUAGE:C,CXX>:-pipe>)
+        # Disable RTTI (C++ only), except on Apple: its libc++abi matches exception types by
+        # typeinfo address, and with -fno-rtti each TU gets a hidden copy of the std exception
+        # typeinfo, so catch (const std::logic_error&) misses what libc++ throws.
+        if (NOT APPLE)
+            add_compile_options($<$<COMPILE_LANGUAGE:CXX>:-fno-rtti>)
+        endif()
     endif()
 
     if (ENABLE_WERROR)
@@ -282,6 +297,25 @@ else()
     endif()
 endif()
 
+set(LICHII_ENABLE_VTX_HLE OFF)
+if (ARCHITECTURE_x86_64 AND (WIN32 OR LINUX) AND NOT ANDROID)
+    set(LICHII_ENABLE_VTX_HLE ON)
+    add_compile_definitions(LICHII_ENABLE_VTX_HLE=1)
+    set(vtx_notices "${PROJECT_SOURCE_DIR}/vtx-hle/NOTICE"
+                    "${PROJECT_SOURCE_DIR}/vtx-hle/CREDITS.md"
+                    "${PROJECT_SOURCE_DIR}/vtx-hle/README.md"
+                    "${PROJECT_SOURCE_DIR}/LICENSE.txt")
+    set(vtx_notice_dir "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/licenses/vtx-hle")
+    if (IS_MULTI_CONFIG)
+        set(vtx_notice_dir "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/$<CONFIG>/licenses/vtx-hle")
+    endif()
+    add_custom_target(vtx_notices
+        COMMAND "${CMAKE_COMMAND}" -E make_directory "${vtx_notice_dir}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different ${vtx_notices} "${vtx_notice_dir}"
+        VERBATIM)
+    install(FILES ${vtx_notices} DESTINATION share/licenses/vtx-hle)
+endif()
+
 add_subdirectory(common)
 add_subdirectory(network)
 
@@ -323,6 +357,9 @@ function(lichii_add_version_info target description file_name)
     if (LICHII_BUILD_TAG MATCHES "^build-([0-9]+)$")
         set(LICHII_VERSION_NUMBER ${CMAKE_MATCH_1})
         set(LICHII_VERSION_STRING ${LICHII_BUILD_TAG})
+    elseif (LICHII_BUILD_TAG STREQUAL "nightly")
+        set(LICHII_VERSION_NUMBER 0)
+        set(LICHII_VERSION_STRING "nightly")
     else()
         set(LICHII_VERSION_NUMBER 0)
         set(LICHII_VERSION_STRING "local build")
