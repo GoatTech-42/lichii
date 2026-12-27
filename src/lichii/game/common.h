@@ -66,11 +66,9 @@ inline bool FilterMatches(const QString& filter, const QStandardItem* item) {
     const QString file_program_id = QStringLiteral("%1").arg(program_id, 16, 16, QLatin1Char{'0'});
     const QString file_name = sluggify(file_path.mid(file_path.lastIndexOf(QLatin1Char{'/'}) + 1) +
                                        QLatin1Char{' '} + file_title);
-    const bool name_matches = !norm_filter.isEmpty() &&
-                              (ContainsAllWords(file_name, norm_filter) ||
-                               ContainsAllWords(file_title, norm_filter));
-    const bool id_matches =
-        program_id != 0 && hex_only.match(id_filter).hasMatch() &&
+    const bool name_matches = !norm_filter.isEmpty() && (ContainsAllWords(file_name, norm_filter) ||
+                                                         ContainsAllWords(file_title, norm_filter));
+    const bool id_matches = program_id != 0 && hex_only.match(id_filter).hasMatch() &&
                             file_program_id.contains(id_filter);
     return name_matches || id_matches;
 }
