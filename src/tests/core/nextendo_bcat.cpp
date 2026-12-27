@@ -216,8 +216,8 @@ TEST_CASE("Nextendo BCAT installs, keeps and replaces a title's cache", "[core][
     auto lock = target;
     lock += ".nextendo-install.lock";
     REQUIRE(fs::exists(lock));
-    REQUIRE(std::distance(fs::directory_iterator{target.parent_path()},
-                          fs::directory_iterator{}) == 2);
+    REQUIRE(std::distance(fs::directory_iterator{target.parent_path()}, fs::directory_iterator{}) ==
+            2);
 }
 
 TEST_CASE("Nextendo BCAT reinstalls over a hash marker it can't read", "[core][bcat]") {
