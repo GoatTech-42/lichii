@@ -181,9 +181,8 @@ private:
 
     /// Workbuffer for splitters
     std::span<SplitterInfo> splitter_infos{};
-    /// Size of the guest blob being parsed, and whether parsing hit a bad record.
+    /// Size of the guest blob being parsed.
     u64 update_size{};
-    bool update_failed{};
     /// Number of splitters in buffer
     s32 info_count{};
     /// Workbuffer for destinations

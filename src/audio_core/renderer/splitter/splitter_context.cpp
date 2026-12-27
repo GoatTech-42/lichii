@@ -121,13 +121,10 @@ bool SplitterContext::Update(const u8* input, const u64 input_size) {
     }
 
     update_size = input_size;
-    update_failed = false;
     u32 offset{sizeof(InParameterHeader)};
     offset = UpdateInfo(input, offset, in_params->info_count);
-    if (!update_failed) {
-        offset = UpdateData(input, offset, in_params->destination_count);
-    }
-    return !update_failed;
+    offset = UpdateData(input, offset, in_params->destination_count);
+    return true;
 }
 
 u32 SplitterContext::UpdateInfo(const u8* input, u32 offset, const u32 splitter_count) {
@@ -146,15 +143,17 @@ u32 SplitterContext::UpdateInfo(const u8* input, u32 offset, const u32 splitter_
         }
 
         // The record is the header, 3 words of padding and one id per destination.
-        if (!InBlob(offset, sizeof(SplitterInfo::InParameter) + 3 * sizeof(s32) +
-                                u64{info_header->destination_count} * sizeof(s32))) {
+        const u64 record_size = sizeof(SplitterInfo::InParameter) + 3 * sizeof(s32) +
+                                u64{info_header->destination_count} * sizeof(s32);
+        if (!InBlob(offset, record_size)) {
             break;
         }
 
         auto& info{splitter_infos[info_header->id]};
+        // A record naming a destination that doesn't exist is skipped, the others still apply.
         if (!RecomposeDestination(info, info_header)) {
-            update_failed = true;
-            break;
+            offset += static_cast<u32>(record_size);
+            continue;
         }
 
         offset += info.Update(info_header);
@@ -183,9 +182,10 @@ u32 SplitterContext::UpdateData(const u8* input, u32 offset, const u32 count) {
                 reinterpret_cast<const SplitterDestinationData::InParameter*>(input + offset);
 
             if (data_header->magic != GetSplitterSendDataMagic()) {
-                continue;
+                break;
             }
             if (data_header->id < 0 || data_header->id >= destinations_count) {
+                offset += static_cast<u32>(record_size);
                 continue;
             }
 
@@ -202,9 +202,10 @@ u32 SplitterContext::UpdateData(const u8* input, u32 offset, const u32 count) {
                                                                                        offset);
 
             if (data_header_v2a->magic != GetSplitterSendDataMagic()) {
-                continue;
+                break;
             }
             if (data_header_v2a->id < 0 || data_header_v2a->id >= destinations_count) {
+                offset += static_cast<u32>(record_size);
                 continue;
             }
 
@@ -244,9 +245,10 @@ u32 SplitterContext::UpdateData(const u8* input, u32 offset, const u32 count) {
                                                                                        offset);
 
             if (data_header_v2b->magic != GetSplitterSendDataMagic()) {
-                continue;
+                break;
             }
             if (data_header_v2b->id < 0 || data_header_v2b->id >= destinations_count) {
+                offset += static_cast<u32>(record_size);
                 continue;
             }
 

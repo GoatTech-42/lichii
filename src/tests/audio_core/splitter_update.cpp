@@ -77,3 +77,31 @@ TEST_CASE("Audio renderer splitter update stops at the last record", "[audio_cor
 
     REQUIRE(context.Update(blob.data(), blob.size()));
 }
+
+TEST_CASE("Audio renderer splitter update skips a record with a bad destination", "[audio_core]") {
+    using AudioCore::Renderer::SplitterInfo;
+    std::vector<u8> workbuffer(0x1000, 0);
+    AudioCore::WorkbufferAllocator allocator{workbuffer, workbuffer.size()};
+    auto context{MakeContext(allocator)};
+
+    // Two records: the first names destination 7 of 2, the second is valid.
+    constexpr size_t record_size = sizeof(SplitterInfo::InParameter) + 4 * sizeof(s32);
+    std::vector<u8> blob(sizeof(InParameterHeader) + 2 * record_size, 0);
+    auto* header = reinterpret_cast<InParameterHeader*>(blob.data());
+    header->magic = AudioCore::GetSplitterInParamHeaderMagic();
+    header->info_count = 2;
+    header->destination_count = 0;
+    for (s32 i = 0; i < 2; ++i) {
+        auto* record = reinterpret_cast<SplitterInfo::InParameter*>(
+            blob.data() + sizeof(InParameterHeader) + i * record_size);
+        record->magic = AudioCore::GetSplitterInfoMagic();
+        record->id = i;
+        record->sample_rate = 48000;
+        record->destination_count = 1;
+        *reinterpret_cast<u32*>(record + 1) = i == 0 ? 7 : 1;
+    }
+
+    REQUIRE(context.Update(blob.data(), blob.size()));
+    CHECK(context.GetInfo(0).GetDestinationCount() == 0);
+    CHECK(context.GetInfo(1).GetDestinationCount() == 1);
+}
