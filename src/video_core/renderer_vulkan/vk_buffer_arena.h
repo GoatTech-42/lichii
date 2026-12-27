@@ -104,6 +104,12 @@ public:
         return enabled ? &clock : nullptr;
     }
 
+    /// The host GPU completes the buffer write stamped `stamp` before what is recorded next. The
+    /// back can't submit the write while it collects for GPURender: the packet waits for it.
+    void WaitForWrite(u64 stamp);
+    /// GPURender, before it records a packet: the wait its commands ask for (TakeWriteWait).
+    void PlayWriteWait(u64 stamp);
+
     /// Plays the queued commands. Scheduler entry points call PlayPending.
     void Play();
 
@@ -128,11 +134,19 @@ public:
         collect_stamp = 0;
         return stamp;
     }
-    /// GPURender: plays what the back collected for a draw, stamped `stamp`.
+    /// GPURender: plays what the back collected, stamped `stamp`.
+    void PlayCollected(const VideoCommon::CommandArena& commands, u64 stamp);
+    /// GPURender: the work stamped `stamp` is recorded. For a draw, call it once the draw itself is
+    /// and not where its buffer commands are played: a submission in between moves the draw to a
+    /// later tick, and the back would take what it reads for free too early.
+    void MapCollected(u64 stamp);
+    /// GPURender: plays what the back collected for a draw, whose stamp is mapped later.
     /// When `ensure_vertex_mask` is non-zero, any enabled vertex buffer binding not yet bound in
     /// the current Vulkan command buffer epoch is rebound from GPURender's shadow cache.
-    void PlayCollected(const VideoCommon::CommandArena& commands, u64 stamp,
-                       u32 ensure_vertex_mask = 0);
+    void PlayDrawCommands(const VideoCommon::CommandArena& commands, u32 ensure_vertex_mask);
+    /// GPURender: a submission followed PlayDrawCommands: binds the draw's index and vertex buffers
+    /// in the new command buffer.
+    void BindDrawBuffersAgain(const VideoCommon::CommandArena& commands, u32 ensure_vertex_mask);
     void RebindVerticesIfNewCommandBuffer(u32 enabled_mask);
     /// Once a frame: frees the stamp of commands that ran without the arena.
     void TickFrame();
@@ -288,6 +302,11 @@ private:
     const Device& device;
     Scheduler& scheduler;
     const bool enabled;
+    /// vkCmdBindVertexBuffers2 is given strides only when graphics pipelines take them from it
+    /// (VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE). With dynamic vertex input they have
+    /// VK_DYNAMIC_STATE_VERTEX_INPUT_EXT instead and vkCmdSetVertexInputEXT sets the same strides:
+    /// strides given here too are state the pipeline has static (VUID-vkCmdDraw-None-08608).
+    const bool pass_strides;
     VideoCommon::CommandArena queued;
     VideoCommon::CommandArena play;
     VideoCommon::ArenaClock clock;
