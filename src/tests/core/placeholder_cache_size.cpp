@@ -10,8 +10,8 @@
 TEST_CASE("PlaceholderCache refuses a size over the free space", "[core][vfs]") {
     const Tests::TempDir temp{"lichii-placeholder-size"};
     FileSys::RealVfsFilesystem real;
-    const auto root = real.OpenDirectory(Common::FS::PathToUTF8String(temp.Path()),
-                                         FileSys::OpenMode::ReadWrite);
+    const auto root =
+        real.OpenDirectory(Common::FS::PathToUTF8String(temp.Path()), FileSys::OpenMode::ReadWrite);
     REQUIRE(root);
     const FileSys::PlaceholderCache cache{root};
 
