@@ -847,6 +847,31 @@ TEST_CASE("nvn hle texture: WriteTexels and ReadTexels on a block-linear texture
             CHECK(Bytes(rig, DATA + row * 64, 32) == std::vector<u8>(32, 0xEE));
         }
     }
+
+    SECTION("a sub-rectangle past the first GOB is written and read back") {
+        rig.Call("nvnTextureWriteTexels", {I(TEXTURE), I(0), I(REGION), I(DATA)});
+        std::vector<u8> patch(8 * 4 * 4, 0xEE);
+        REQUIRE(rig.memory.Write(DATA2, patch.data(), patch.size()));
+        rig.memory.Put(REGION, std::array<s32, 6>{20, 10, 0, 8, 4, 1});
+        rig.Call("nvnTextureWriteTexels", {I(TEXTURE), I(0), I(REGION), I(DATA2)});
+
+        std::vector<u8> linear = texels;
+        for (u32 y = 10; y < 14; ++y) {
+            for (u32 x = 20; x < 28; ++x) {
+                std::memset(linear.data() + (y * SIZE + x) * 4, 0xEE, 4);
+            }
+        }
+        std::vector<u8> expected(layout.size, 0);
+        Tegra::Texture::SwizzleTexture(expected, linear, 4, SIZE, SIZE, 1, tile_h, tile_d, 0, true);
+        CHECK(Bytes(rig, storage, expected.size()) == expected);
+
+        Fill(rig, DATA, 8 * 4 * 64, 0);
+        rig.Call("nvnTextureReadTexelsStrided",
+                 {I(TEXTURE), I(0), I(REGION), I(DATA), I(64), I(0)});
+        for (u32 row = 0; row < 4; ++row) {
+            CHECK(Bytes(rig, DATA + row * 64, 32) == std::vector<u8>(32, 0xEE));
+        }
+    }
 }
 
 TEST_CASE("nvn hle texture: a high storage class device tiles texels in Maxwell GOB order",
