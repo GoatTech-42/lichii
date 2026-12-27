@@ -81,7 +81,8 @@ TEST_CASE("Subrect copies skip rectangles that leave the surface", "[video_core]
         REQUIRE(swizzle(0xFFFFFFF0u, 0, 64, 8, s.SwizzledSize(), s.LinearSize(), s));
     }
     SECTION("swizzled buffer smaller than the surface") {
-        REQUIRE(swizzle(0, 0, 16, 8, s.SwizzledSize() / 4, s.LinearSize(), s));
+        // The rectangle lies in the first GOB, 512 bytes.
+        REQUIRE(swizzle(0, 0, 16, 8, 256, s.LinearSize(), s));
     }
     SECTION("more lines than the linear buffer holds") {
         Surface deep = s;
@@ -117,4 +118,15 @@ TEST_CASE("Subrect copies from a later slice need only the rows they copy", "[vi
     UnswizzleSubrect(back, swizzled, s.bpp, s.width, s.height, s.depth, 0, 0, s.width, lines,
                      s.block_height, s.block_depth, pitch, false, 1);
     CHECK(back == linear);
+}
+
+TEST_CASE("Subrect copies accept a buffer that ends at the last GOB they touch",
+          "[video_core]") {
+    const Surface s;
+    const u32 pitch = 16 * s.bpp;
+    std::vector<u8> linear(size_t{pitch} * 8, 1);
+    std::vector<u8> swizzled(512, Sentinel);
+    SwizzleSubrect(swizzled, linear, s.bpp, s.width, s.height, s.depth, 0, 0, 16, 8,
+                   s.block_height, s.block_depth, pitch);
+    CHECK_FALSE(Untouched(swizzled));
 }

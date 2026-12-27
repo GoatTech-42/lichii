@@ -306,16 +306,34 @@ bool SubrectInBounds(std::size_t swizzled_size, std::size_t linear_size, u32 byt
     if (origin_y >= height || u64{origin_x} + extent_x > width) {
         return false;
     }
-    const auto align_up = [](u64 value, u32 shift) {
-        return (value + (u64{1} << shift) - 1) >> shift << shift;
-    };
     // The impl copies up to height - origin_y lines per slice, from origin_z to the last slice.
     const u64 lines_per_slice = (std::min<u64>)(num_lines, height - origin_y);
     const u64 lines = (std::min<u64>)(num_lines, lines_per_slice * (depth - origin_z));
-    const u64 slices_end = origin_z + (lines + lines_per_slice - 1) / lines_per_slice;
-    const u64 swizzled_needed = align_up(u64{width} * bytes_per_pixel, GOB_SIZE_X_SHIFT) *
-                                align_up(height, GOB_SIZE_Y_SHIFT + block_height) *
-                                align_up(slices_end, GOB_SIZE_Z_SHIFT + block_depth);
+    const u64 slices = (lines + lines_per_slice - 1) / lines_per_slice;
+
+    // A caller may pass only the start of the surface, up to the last GOB it touches, so measure
+    // to that GOB and not to the end of the surface.
+    const u64 gobs_in_x = Common::DivCeilLog2(u64{width} * bytes_per_pixel, GOB_SIZE_X_SHIFT);
+    const u32 x_shift = GOB_SIZE_SHIFT + block_height + block_depth;
+    const u64 block_size = gobs_in_x << x_shift;
+    const u64 slice_size =
+        Common::DivCeilLog2(u64{height}, u64{block_height + GOB_SIZE_Y_SHIFT}) * block_size;
+    const u64 last_gob_x =
+        ((u64{origin_x} + extent_x) * bytes_per_pixel - 1) >> GOB_SIZE_X_SHIFT;
+    const auto slice_end = [&](u64 slice, u64 lines_in_slice) {
+        const u64 z = origin_z + slice;
+        const u64 block_y = (origin_y + lines_in_slice - 1) >> GOB_SIZE_Y_SHIFT;
+        return (z >> block_depth) * slice_size +
+               ((z & ((1U << block_depth) - 1)) << (GOB_SIZE_SHIFT + block_height)) +
+               (block_y >> block_height) * block_size +
+               ((block_y & ((1U << block_height) - 1)) << GOB_SIZE_SHIFT) +
+               (last_gob_x << x_shift) + (u64{1} << GOB_SIZE_SHIFT);
+    };
+    // The last slice may hold fewer lines, so the one before it can reach further.
+    u64 swizzled_needed = slice_end(slices - 1, lines - (slices - 1) * lines_per_slice);
+    if (slices > 1) {
+        swizzled_needed = (std::max)(swizzled_needed, slice_end(slices - 2, lines_per_slice));
+    }
     if (swizzled_needed > swizzled_size) {
         return false;
     }
