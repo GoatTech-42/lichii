@@ -52,12 +52,12 @@ inline bool FilterMatches(const QString& filter, const QStandardItem* item) {
 
     auto const sluggify = [](const QString& s) {
         QString o(s.normalized(QString::NormalizationForm_D).toLower());
-        return o.replace(QRegularExpression(QStringLiteral("[^a-z\\s]")), QStringLiteral(""));
+        return o.replace(QRegularExpression(QStringLiteral("[^a-z0-9\\s]")), QStringLiteral(""));
     };
 
-    const auto norm_filter = sluggify(filter);
-    // The name slug drops digits, but program ids are made of them: compare the id with the raw
-    // query, and only when all of it is hexadecimal, so a name like "mario" never matches ids.
+    // Digits stay, so a numeric title such as "2048" is still found by name.
+    const auto norm_filter = sluggify(filter).trimmed();
+    // Compare the program id with the raw query, and only when all of it is hexadecimal, so a name like "mario" never matches ids.
     const auto id_filter = filter.trimmed().toLower();
     static const QRegularExpression hex_only(QStringLiteral("\\A[0-9a-f]+\\z"));
     const auto program_id = item->data(GameListItemPath::ProgramIdRole).toULongLong();

@@ -49,6 +49,16 @@ private slots:
         QVERIFY(!Lichii::FilterMatches(QStringLiteral("0000"), &no_id));
         QVERIFY(Lichii::FilterMatches(QStringLiteral("folder"), &no_id));
     }
+
+    void NumericTitlesStaySearchableByName() {
+        QStandardItem game;
+        game.setData(QStringLiteral("2048"), GameListItemPath::TitleRole);
+        game.setData(QStringLiteral("/games/2048.nsp"), GameListItemPath::FullPathRole);
+        game.setData(0x0100F2C0115B6000ULL, GameListItemPath::ProgramIdRole);
+
+        QVERIFY(Lichii::FilterMatches(QStringLiteral("2048"), &game));
+        QVERIFY(!Lichii::FilterMatches(QStringLiteral("9999 "), &game));
+    }
 };
 
 QTEST_MAIN(GameSearchTest)
