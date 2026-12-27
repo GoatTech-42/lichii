@@ -13,6 +13,9 @@ namespace AudioCore::Renderer {
 
 SplitterDestinationData* SplitterContext::GetDestinationData(const s32 splitter_id,
                                                              const s32 destination_id) {
+    if (splitter_id < 0 || splitter_id >= info_count) {
+        return nullptr;
+    }
     return splitter_infos[splitter_id].GetData(destination_id);
 }
 
@@ -108,8 +111,8 @@ bool SplitterContext::Update(const u8* input, const u64 input_size) {
         return false;
     }
 
-    if (in_params->info_count < 0 || in_params->info_count > info_count ||
-        in_params->destination_count < 0 || in_params->destination_count > destinations_count) {
+    // Counts past the records that follow are fine: parsing stops at the last record.
+    if (in_params->info_count < 0 || in_params->destination_count < 0) {
         return false;
     }
 
@@ -130,13 +133,12 @@ bool SplitterContext::Update(const u8* input, const u64 input_size) {
 u32 SplitterContext::UpdateInfo(const u8* input, u32 offset, const u32 splitter_count) {
     for (u32 i = 0; i < splitter_count; i++) {
         if (!InBlob(offset, sizeof(SplitterInfo::InParameter))) {
-            update_failed = true;
             break;
         }
         auto info_header{reinterpret_cast<const SplitterInfo::InParameter*>(input + offset)};
 
         if (info_header->magic != GetSplitterInfoMagic()) {
-            continue;
+            break;
         }
 
         if (info_header->id < 0 || info_header->id >= info_count) {
@@ -146,7 +148,6 @@ u32 SplitterContext::UpdateInfo(const u8* input, u32 offset, const u32 splitter_
         // The record is the header, 3 words of padding and one id per destination.
         if (!InBlob(offset, sizeof(SplitterInfo::InParameter) + 3 * sizeof(s32) +
                                 u64{info_header->destination_count} * sizeof(s32))) {
-            update_failed = true;
             break;
         }
 
@@ -174,7 +175,6 @@ u32 SplitterContext::UpdateData(const u8* input, u32 offset, const u32 count) {
                                     ? sizeof(SplitterDestinationData::InParameterVersion2a)
                                     : sizeof(SplitterDestinationData::InParameterVersion2b);
         if (!InBlob(offset, record_size)) {
-            update_failed = true;
             break;
         }
 

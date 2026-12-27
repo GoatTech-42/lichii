@@ -44,17 +44,37 @@ TEST_CASE("Audio renderer splitter update rejects truncated blobs", "[audio_core
     std::vector<u8> blob(sizeof(InParameterHeader) - 1, 0);
     REQUIRE_FALSE(context.Update(blob.data(), blob.size()));
 
-    // Valid header, one destination announced, but no room for its record.
+    // Valid header, one destination announced, but no record: parsing stops, nothing is read.
     blob.resize(sizeof(InParameterHeader));
     auto* header = reinterpret_cast<InParameterHeader*>(blob.data());
     header->magic = AudioCore::GetSplitterInParamHeaderMagic();
     header->info_count = 0;
     header->destination_count = 1;
-    REQUIRE_FALSE(context.Update(blob.data(), blob.size()));
+    REQUIRE(context.Update(blob.data(), blob.size()));
 
-    // Header counts beyond the initialized limits.
-    header->destination_count = 3;
-    REQUIRE_FALSE(context.Update(blob.data(), blob.size()));
     header->destination_count = -1;
     REQUIRE_FALSE(context.Update(blob.data(), blob.size()));
+}
+
+TEST_CASE("Audio renderer splitter update stops at the last record", "[audio_core]") {
+    using AudioCore::Renderer::SplitterInfo;
+    std::vector<u8> workbuffer(0x1000, 0);
+    AudioCore::WorkbufferAllocator allocator{workbuffer, workbuffer.size()};
+    auto context{MakeContext(allocator)};
+
+    // Three splitters announced (more than the context holds), one record present.
+    std::vector<u8> blob(sizeof(InParameterHeader) + sizeof(SplitterInfo::InParameter) +
+                             3 * sizeof(s32),
+                         0);
+    auto* header = reinterpret_cast<InParameterHeader*>(blob.data());
+    header->magic = AudioCore::GetSplitterInParamHeaderMagic();
+    header->info_count = 3;
+    header->destination_count = 0;
+    auto* record = reinterpret_cast<SplitterInfo::InParameter*>(blob.data() + sizeof(*header));
+    record->magic = AudioCore::Renderer::GetSplitterInfoMagic();
+    record->id = 1;
+    record->sample_rate = 48000;
+    record->destination_count = 0;
+
+    REQUIRE(context.Update(blob.data(), blob.size()));
 }

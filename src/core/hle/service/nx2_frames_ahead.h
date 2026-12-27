@@ -26,6 +26,14 @@ inline constexpr u64 DuskbloodsNetworkTest = 0x0400D1D02399A000ULL;
 // City Trial waited ~5 ms a frame per worker for its own frame; a frame ahead it renders
 // correctly and runs ~17% faster (42 -> 49 fps).
 inline constexpr u64 KirbyAirRiders = 0x040077201BE50000ULL;
+// 24-kart race starts blocked ~3.7 ms/frame in PresentClientBuffer on the current GPU fence
+// while leaving GPUBack idle (~2.5 ms/frame); running a frame ahead eliminates the fence stall
+// cleanly with no stale-data artifacts.
+inline constexpr u64 MarioKartWorld = 0x0400C3F00006E000ULL;
+// The room spin waited ~7.5 ms/frame on the current GPU fence with GPUBack mostly idle; running a
+// frame ahead raised 73.4 to 84-88 FPS with max 44 ms instead of 139 ms hitches in isolated CLI
+// trials (D037/D038/D040).
+inline constexpr u64 HogwartsLegacy = 0x04009570209F8000ULL;
 } // namespace Nx2FramesAheadTitles
 
 /// Which fence a present waits for: this frame's (0), the previous frame's, so the game prepares
@@ -41,7 +49,8 @@ inline constexpr u64 KirbyAirRiders = 0x040077201BE50000ULL;
         return 0;
     }
     if (program_id == OcarinaOfTime || program_id == FireEmblemFortunesWeave ||
-        program_id == DuskbloodsNetworkTest || program_id == KirbyAirRiders) {
+        program_id == DuskbloodsNetworkTest || program_id == KirbyAirRiders ||
+        program_id == MarioKartWorld || program_id == HogwartsLegacy) {
         return 1;
     }
     return -1;
