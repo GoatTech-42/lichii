@@ -71,7 +71,7 @@ TEST_CASE("Audio renderer splitter update stops at the last record", "[audio_cor
     header->info_count = 3;
     header->destination_count = 0;
     auto* record = reinterpret_cast<SplitterInfo::InParameter*>(blob.data() + sizeof(*header));
-    record->magic = AudioCore::Renderer::GetSplitterInfoMagic();
+    record->magic = AudioCore::GetSplitterInfoMagic();
     record->id = 1;
     record->sample_rate = 48000;
     record->destination_count = 0;
