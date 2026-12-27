@@ -365,7 +365,7 @@ void SwizzleTexture(std::span<u8> output, std::span<const u8> input, u32 bytes_p
                   stride, native_tiling);
 }
 
-void SwizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes_per_pixel, u32 width,
+bool SwizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes_per_pixel, u32 width,
                     u32 height, u32 depth, u32 origin_x, u32 origin_y, u32 extent_x, u32 extent_y,
                     u32 block_height, u32 block_depth, u32 pitch_linear, bool native_tiling,
                     u32 origin_z) {
@@ -373,14 +373,15 @@ void SwizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes_p
                          origin_x, origin_y, origin_z, extent_x, extent_y, block_height,
                          block_depth, pitch_linear)) {
         LOG_ERROR(HW_GPU, "SwizzleSubrect rectangle is outside its buffers");
-        return;
+        return false;
     }
     switch (bytes_per_pixel) {
 #define BPP_CASE(x)                                                                                \
     case x:                                                                                        \
-        return SwizzleSubrectImpl<true, x>(output, input, width, height, depth, origin_x,          \
-                                           origin_y, extent_x, extent_y, block_height,             \
-                                           block_depth, pitch_linear, native_tiling, origin_z);
+        SwizzleSubrectImpl<true, x>(output, input, width, height, depth, origin_x, origin_y,       \
+                                    extent_x, extent_y, block_height, block_depth, pitch_linear,   \
+                                    native_tiling, origin_z);                                      \
+        return true;
         BPP_CASE(1)
         BPP_CASE(2)
         BPP_CASE(3)
@@ -392,11 +393,11 @@ void SwizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes_p
 #undef BPP_CASE
     default:
         ASSERT_MSG(false, "Invalid bytes_per_pixel={}", bytes_per_pixel);
-        break;
+        return false;
     }
 }
 
-void UnswizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes_per_pixel,
+bool UnswizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes_per_pixel,
                       u32 width, u32 height, u32 depth, u32 origin_x, u32 origin_y, u32 extent_x,
                       u32 extent_y, u32 block_height, u32 block_depth, u32 pitch_linear,
                       bool native_tiling, u32 origin_z) {
@@ -404,14 +405,15 @@ void UnswizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes
                          origin_x, origin_y, origin_z, extent_x, extent_y, block_height,
                          block_depth, pitch_linear)) {
         LOG_ERROR(HW_GPU, "UnswizzleSubrect rectangle is outside its buffers");
-        return;
+        return false;
     }
     switch (bytes_per_pixel) {
 #define BPP_CASE(x)                                                                                \
     case x:                                                                                        \
-        return SwizzleSubrectImpl<false, x>(output, input, width, height, depth, origin_x,         \
-                                            origin_y, extent_x, extent_y, block_height,            \
-                                            block_depth, pitch_linear, native_tiling, origin_z);
+        SwizzleSubrectImpl<false, x>(output, input, width, height, depth, origin_x, origin_y,      \
+                                     extent_x, extent_y, block_height, block_depth, pitch_linear,  \
+                                     native_tiling, origin_z);                                     \
+        return true;
         BPP_CASE(1)
         BPP_CASE(2)
         BPP_CASE(3)
@@ -423,7 +425,7 @@ void UnswizzleSubrect(std::span<u8> output, std::span<const u8> input, u32 bytes
 #undef BPP_CASE
     default:
         ASSERT_MSG(false, "Invalid bytes_per_pixel={}", bytes_per_pixel);
-        break;
+        return false;
     }
 }
 

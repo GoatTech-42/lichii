@@ -110,10 +110,20 @@ TEST_CASE("Subrect copies from a later slice need only the rows they copy", "[vi
     const u32 pitch = s.width * s.bpp;
     // 40 lines from slice 1: the 32 of that slice and 8 of the next, packed in the linear side.
     constexpr u32 lines = 40;
-    std::vector<u8> linear(size_t{pitch} * lines, 1);
+    // A different value per line, so a line in the wrong slice shows.
+    std::vector<u8> linear(size_t{pitch} * lines);
+    for (size_t i = 0; i < linear.size(); ++i) {
+        linear[i] = static_cast<u8>(i / pitch + 1);
+    }
     std::vector<u8> swizzled(s.SwizzledSize(), Sentinel);
-    SwizzleSubrect(swizzled, linear, s.bpp, s.width, s.height, s.depth, 0, 0, s.width, lines,
-                   s.block_height, s.block_depth, pitch, false, 1);
+    REQUIRE(SwizzleSubrect(swizzled, linear, s.bpp, s.width, s.height, s.depth, 0, 0, s.width,
+                           lines, s.block_height, s.block_depth, pitch, false, 1));
+    // The slices of this surface follow one another. Slice 0 is left alone, slice 1 starts with the
+    // first line and slice 2 with line 32.
+    const size_t slice_size = s.SwizzledSize() / s.depth;
+    CHECK(swizzled[0] == Sentinel);
+    CHECK(swizzled[slice_size] == linear[0]);
+    CHECK(swizzled[2 * slice_size] == linear[32 * size_t{pitch}]);
     std::vector<u8> back(linear.size(), Sentinel);
     UnswizzleSubrect(back, swizzled, s.bpp, s.width, s.height, s.depth, 0, 0, s.width, lines,
                      s.block_height, s.block_depth, pitch, false, 1);
@@ -128,4 +138,16 @@ TEST_CASE("Subrect copies accept a buffer that ends at the last GOB they touch",
     SwizzleSubrect(swizzled, linear, s.bpp, s.width, s.height, s.depth, 0, 0, 16, 8, s.block_height,
                    s.block_depth, pitch);
     CHECK_FALSE(Untouched(swizzled));
+}
+
+TEST_CASE("Subrect copies report a rectangle they reject", "[video_core]") {
+    const Surface s;
+    const u32 pitch = 16 * s.bpp;
+    std::vector<u8> linear(size_t{pitch} * 8, 1);
+    std::vector<u8> swizzled(16, Sentinel);
+    CHECK_FALSE(SwizzleSubrect(swizzled, linear, s.bpp, s.width, s.height, s.depth, 0, 0, 16, 8,
+                               s.block_height, s.block_depth, pitch));
+    CHECK_FALSE(UnswizzleSubrect(linear, swizzled, s.bpp, s.width, s.height, s.depth, 0, 0, 16, 8,
+                                 s.block_height, s.block_depth, pitch));
+    CHECK(Untouched(swizzled));
 }
