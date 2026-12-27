@@ -31,6 +31,7 @@
 #include "shader_recompiler/frontend/maxwell/translate_program.h"
 #include "shader_recompiler/host_translate_info.h"
 #include "shader_recompiler/ir_opt/passes.h"
+#include "video_core/renderer_vulkan/pipeline_shader_emission.h"
 #ifdef SHADER_SWEEP_V2
 #include "common/unique_function.h"
 #include "video_core/pipeline_cache_files.h"
@@ -284,6 +285,11 @@ public:
         }
         return code.at((address - low) / 8);
     }
+    u32 ProgramSizeLimit() const override {
+        // Only the capture is read (ReadInstruction throws outside it), and a lowered native
+        // program may be longer than a Maxwell program's limit, as in the emulator.
+        return std::numeric_limits<u32>::max();
+    }
     u32 TranslateProgramAddress(u32 address) const override {
         if (!IsNativeProgram())
             return address;
@@ -363,6 +369,12 @@ public:
     }
     u32 LocalMemorySize() const override {
         return local_memory;
+    }
+    u32 LocalMemoryHighSize() override {
+        if (!captured) {
+            return 0;
+        }
+        return Lookup(cbuf_values, CbufKey(~0U, 3), "native local memory layout");
     }
     u32 SharedMemorySize() const override {
         return shared_memory;
@@ -664,6 +676,7 @@ Shader::HostTranslateInfo OfflineHost() {
         field("single_lane_geometry_subgroups", &H::single_lane_geometry_subgroups);
         field("support_byte_addressed_r16", &H::support_byte_addressed_r16);
         field("support_handle_table_arrays", &H::support_handle_table_arrays);
+        field("index_storage_buffer_array", &H::index_storage_buffer_array);
     });
     host.ApplyDescriptorLimitPolicy();
     return host;
@@ -873,12 +886,15 @@ std::vector<PipelineStage> CompileLegacyPipeline(std::span<OfflineEnvironment> e
     std::vector<PipelineStage> stages;
     if (envs.front().ShaderStage() == Stage::Compute) {
         OfflineEnvironment& env = envs.front();
+        u64 shader_hash;
+        std::memcpy(&shader_hash, key.data(), sizeof(shader_hash));
         diagnostic["phase"] = "translate";
         diagnostic["failed_slot"] = 0;
         Shader::Maxwell::Flow::CFG cfg{env, flow_pool, Shader::Maxwell::Location{env.EntryPoint()}};
         auto program = Shader::Maxwell::TranslateProgram(inst_pool, block_pool, env, cfg, host);
         diagnostic["phase"] = "spirv";
-        stages.push_back({0, Stage::Compute, Shader::Backend::SPIRV::EmitSPIRV(profile, program)});
+        Vulkan::KeepKnownRouting(program, shader_hash);
+        stages.push_back({0, Stage::Compute, Vulkan::EmitComputeShader(profile, program, shader_hash)});
         diagnostic.erase("failed_slot");
         return stages;
     }
@@ -928,7 +944,8 @@ std::vector<PipelineStage> CompileLegacyPipeline(std::span<OfflineEnvironment> e
         Shader::IR::Program& program = programs[stage.slot];
         auto runtime = PipelineRuntime(key, hashes, programs, program, previous);
         Shader::Maxwell::ConvertLegacyToGeneric(program, runtime);
-        stage.spirv = Shader::Backend::SPIRV::EmitSPIRV(profile, runtime, program, bindings);
+        stage.spirv = Vulkan::EmitPipelineShader(profile, runtime, program, bindings,
+                                                 hashes[stage.slot]);
         previous = &program;
     }
     diagnostic.erase("failed_slot");

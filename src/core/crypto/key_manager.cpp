@@ -227,19 +227,19 @@ Ticket Ticket::Read(std::span<const u8> raw_data) {
     case SignatureType::RSA_4096_SHA1:
     case SignatureType::RSA_4096_SHA256: {
         RSA4096Ticket ticket{};
-        std::memcpy(&ticket, raw_data.data(), sizeof(ticket));
+        std::memcpy(&ticket, raw_data.data(), std::min(raw_data.size(), sizeof(ticket)));
         return Ticket{ticket};
     }
     case SignatureType::RSA_2048_SHA1:
     case SignatureType::RSA_2048_SHA256: {
         RSA2048Ticket ticket{};
-        std::memcpy(&ticket, raw_data.data(), sizeof(ticket));
+        std::memcpy(&ticket, raw_data.data(), std::min(raw_data.size(), sizeof(ticket)));
         return Ticket{ticket};
     }
     case SignatureType::ECDSA_SHA1:
     case SignatureType::ECDSA_SHA256: {
         ECDSATicket ticket{};
-        std::memcpy(&ticket, raw_data.data(), sizeof(ticket));
+        std::memcpy(&ticket, raw_data.data(), std::min(raw_data.size(), sizeof(ticket)));
         return Ticket{ticket};
     }
     default:
@@ -497,8 +497,11 @@ std::vector<Ticket> GetTicketblob(const Common::FS::IOFile& ticket_save) {
     for (std::size_t offset = 0; offset + 0x4 < buffer.size(); ++offset) {
         if (buffer[offset] == 0x4 && buffer[offset + 1] == 0x0 && buffer[offset + 2] == 0x1 &&
             buffer[offset + 3] == 0x0) {
-            // NOTE: Assumes ticket blob will only contain RSA-2048 tickets.
-            auto ticket = Ticket::Read(std::span{buffer.data() + offset, sizeof(RSA2048Ticket)});
+            // NOTE: Assumes ticket blob will only contain RSA-2048 tickets. The blob may
+            // end partway through a ticket, so the span must stop at the blob's end.
+            const auto remaining = buffer.size() - offset;
+            auto ticket = Ticket::Read(std::span{
+                buffer.data() + offset, std::min<std::size_t>(sizeof(RSA2048Ticket), remaining)});
             offset += sizeof(RSA2048Ticket);
             if (ticket.IsValid()) {
                 out.push_back(ticket);
@@ -677,6 +680,19 @@ void KeyManager::ReloadKeys() {
     LoadFromFile(keys_dir / "console.keys", false);
 
     DeriveMissingMasterKeys();
+}
+
+void KeyManager::ResetKeys() {
+    s128_keys.clear();
+    s256_keys.clear();
+    common_tickets.clear();
+    personal_tickets.clear();
+    ticket_databases_loaded = false;
+    encrypted_keyblobs = {};
+    keyblobs = {};
+    eticket_extended_kek = {};
+    eticket_rsa_keypair = {};
+    ReloadKeys();
 }
 
 static bool ValidCryptoRevisionString(std::string_view base, size_t begin, size_t length) {
@@ -984,6 +1000,18 @@ void KeyManager::SetKey(S256KeyType id, Key256 key, u64 field1, u64 field2) {
     if (iter != s256_file_id.end()) {
         WriteKeyToFile(KeyCategory::Standard, iter->first, key);
     }
+    s256_keys[{id, field1, field2}] = key;
+}
+
+std::optional<Key256> KeyManager::TakeKeyForTest(S256KeyType id, u64 field1, u64 field2) {
+    const auto node = s256_keys.extract({id, field1, field2});
+    if (node.empty()) {
+        return std::nullopt;
+    }
+    return node.mapped();
+}
+
+void KeyManager::RestoreKeyForTest(S256KeyType id, const Key256& key, u64 field1, u64 field2) {
     s256_keys[{id, field1, field2}] = key;
 }
 

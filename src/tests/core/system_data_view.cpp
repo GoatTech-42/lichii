@@ -21,7 +21,9 @@
 
 #include "common/hex_util.h"
 #include "common/scope_exit.h"
+#include "common/settings.h"
 #include "core/constants.h"
+#include "core/file_sys/content_archive.h"
 #include "core/file_sys/errors.h"
 #include "core/file_sys/fssystem/fssystem_nca_header.h"
 #include "core/file_sys/nca_metadata.h"
@@ -31,6 +33,7 @@
 #include "core/file_sys/romfs_factory.h"
 #include "core/file_sys/vfs/vfs_real.h"
 #include "core/file_sys/vfs/vfs_vector.h"
+#include "core/frontend/applets/profile_select.h"
 #include "core/frontend/emu_window.h"
 #include "core/frontend/graphics_context.h"
 #include "core/hle/api_version.h"
@@ -39,7 +42,14 @@
 #include "core/hle/service/acc/acc.h"
 #include "core/hle/service/acc/errors.h"
 #include "core/hle/service/acc/profile_manager.h"
+#include "core/hle/service/am/applet.h"
+#include "core/hle/service/am/applet_data_broker.h"
 #include "core/hle/service/am/applet_manager.h"
+#include "core/hle/service/am/frontend/applet_profile_select.h"
+#include "core/hle/service/am/library_applet_storage.h"
+#include "core/hle/service/am/service/library_applet_accessor.h"
+#include "core/hle/service/am/service/library_applet_self_accessor.h"
+#include "core/hle/service/am/service/storage.h"
 #include "core/hle/service/filesystem/filesystem.h"
 #include "core/hle/service/glue/time/time_zone_binary.h"
 #include "core/hle/service/hle_ipc.h"
@@ -51,6 +61,7 @@
 #include "core/hle/service/system_data_view.h"
 #include "core/loader/deconstructed_rom_directory.h"
 #include "core/reporter.h"
+#include "tests/common/restore_eden_path.h"
 #include "tests/audio_core/sysmix_test_context.h"
 
 namespace {
@@ -120,8 +131,10 @@ FileSys::VirtualDir TimeZoneRomFS(std::string_view version, const std::vector<u8
         std::vector<VirtualDir>{zoneinfo});
 }
 
-void WriteLegacyRecord(const FileSys::VirtualDir& registered, u64 title,
-                       FileSys::VirtualDir directory, u8 id) {
+constexpr size_t LegacyRomFSOffset = 0xC00;
+
+FileSys::VirtualFile WriteLegacyRecord(const FileSys::VirtualDir& registered, u64 title,
+                                      FileSys::VirtualDir directory, u8 id) {
     using namespace FileSys;
     const auto romfs = CreateRomFS(std::move(directory));
     REQUIRE(romfs);
@@ -131,8 +144,9 @@ void WriteLegacyRecord(const FileSys::VirtualDir& registered, u64 title,
     header.content_type = NcaHeader::ContentType::Data;
     header.program_id = title;
     header.sdk_addon_version = 0x000C0000;
-    header.fs_info[0].start_sector = 6;
-    header.fs_info[0].end_sector = 6 + static_cast<u32>((romfs->GetSize() + 0x1FF) / 0x200);
+    header.fs_info[0].start_sector = LegacyRomFSOffset / 0x200;
+    header.fs_info[0].end_sector = header.fs_info[0].start_sector +
+                                   static_cast<u32>((romfs->GetSize() + 0x1FF) / 0x200);
     header.content_size = header.fs_info[0].end_sector * 0x200ULL;
     NcaFsHeader fs{};
     fs.version = 2;
@@ -142,7 +156,7 @@ void WriteLegacyRecord(const FileSys::VirtualDir& registered, u64 title,
     std::vector<u8> bytes(header.content_size);
     std::memcpy(bytes.data(), &header, sizeof(header));
     std::memcpy(bytes.data() + NcaHeader::Size, &fs, sizeof(fs));
-    REQUIRE(romfs->Read(bytes.data() + 0xC00, romfs->GetSize()) == romfs->GetSize());
+    REQUIRE(romfs->Read(bytes.data() + LegacyRomFSOffset, romfs->GetSize()) == romfs->GetSize());
 
     const NcaID nca_id{id};
     const auto name = Common::HexToString(nca_id, false);
@@ -162,6 +176,7 @@ void WriteLegacyRecord(const FileSys::VirtualDir& registered, u64 title,
         CNMT{metadata, {}, {ContentRecord{{}, nca_id, {}, ContentRecordType::Data, 0}}, {}}
             .Serialize();
     REQUIRE(meta->WriteBytes(cnmt) == cnmt.size());
+    return nca;
 }
 
 class ObservedArchive final : public FileSys::VectorVfsFile {
@@ -173,9 +188,9 @@ public:
         return VectorVfsFile::Read(out, short_read && size != 0 ? size - 1 : size, offset);
     }
 
-    std::size_t Write(const u8* data, std::size_t size, std::size_t offset) override {
+    std::size_t Write(const u8* buffer, std::size_t size, std::size_t offset) override {
         ++writes;
-        return VectorVfsFile::Write(data, size, offset);
+        return VectorVfsFile::Write(buffer, size, offset);
     }
 
     bool Resize(std::size_t size) override {
@@ -233,12 +248,11 @@ std::map<std::filesystem::path, std::string> SnapshotProfile(const std::filesyst
 TEST_CASE("Scratch Core leaves the shared filesystem access log untouched",
           "[core][native_home_reporter]") {
     using Common::FS::EdenPath;
+    // The context points the SD card folder at a folder of its own.
     ScopedSystemTestContext environment;
-    const auto sdmc = Common::FS::GetEdenPath(EdenPath::NANDDir) / "sdmc";
-    const auto previous_sdmc = Common::FS::GetEdenPath(EdenPath::SDMCDir);
-    REQUIRE(std::filesystem::create_directory(sdmc));
-    Common::FS::SetEdenPath(EdenPath::SDMCDir, sdmc);
-    SCOPE_EXIT { Tests::RestoreEdenPath(EdenPath::SDMCDir, previous_sdmc); };
+    const auto sdmc = Common::FS::GetEdenPath(EdenPath::SDMCDir);
+    REQUIRE(sdmc == Common::FS::GetEdenPath(EdenPath::NANDDir) / "sdmc");
+    REQUIRE(std::filesystem::is_directory(sdmc));
 
     const auto log = sdmc / "FsAccessLog.txt";
     const auto read_log = [&] {
@@ -663,6 +677,42 @@ TEST_CASE("Native HOME SET uses a scratch profile without changing shared settin
     CHECK(SnapshotProfile(nand) != before);
 }
 
+TEST_CASE("System settings survive a save that cannot replace their file",
+          "[core][system_settings]") {
+    using namespace Service::PSC::Time;
+    using namespace Service::Set;
+
+    SysmixTests::Context context;
+    auto& system = context.system;
+    const auto record = Common::FS::GetEdenPath(Common::FS::EdenPath::NANDDir) /
+                        "system/save/8000000000000050/settings.dat";
+    const LocationName blocked_zone{"America/Los_Angeles"};
+    const LocationName saved_zone{"Europe/Amsterdam"};
+    const LocationName default_zone{"UTC"};
+    LocationName zone{};
+
+    {
+        const auto settings = CreateSettingsServers(system, {});
+        REQUIRE(settings.system->GetDeviceTimeZoneLocationName(&zone).IsSuccess());
+        REQUIRE(zone == default_zone);
+
+        // No file replaces a folder that has something in it, on any system.
+        REQUIRE(std::filesystem::remove(record));
+        REQUIRE(std::filesystem::create_directories(record / "in_use"));
+        CHECK(settings.system->SetDeviceTimeZoneLocationName(blocked_zone).IsSuccess());
+        REQUIRE(settings.system->GetDeviceTimeZoneLocationName(&zone).IsSuccess());
+        CHECK(zone == blocked_zone);
+        REQUIRE(std::filesystem::remove_all(record) == 2);
+
+        CHECK(settings.system->SetDeviceTimeZoneLocationName(saved_zone).IsSuccess());
+        CHECK(std::filesystem::is_regular_file(record));
+    }
+
+    const auto reopened = CreateSettingsServers(system, {});
+    REQUIRE(reopened.system->GetDeviceTimeZoneLocationName(&zone).IsSuccess());
+    CHECK(zone == saved_zone);
+}
+
 TEST_CASE("System data is selected before NS loads fonts and SET serves firmware version",
           "[core][native_home_system_data]") {
     SysmixTests::Context context;
@@ -677,7 +727,11 @@ TEST_CASE("System data is selected before NS loads fonts and SET serves firmware
     };
     fsc.CreateFactories(*system.GetFilesystem());
 
-    ISystemSettingsServer legacy_set{system};
+    // The services, the client thread and the server manager live on the heap: an
+    // ISystemSettingsServer is 211,728 bytes in an MSVC build and this test makes three, so its
+    // frame outgrew the 1 MiB main thread stack Windows gives tests.exe.
+    const auto legacy_set_owner = std::make_unique<ISystemSettingsServer>(system);
+    ISystemSettingsServer& legacy_set = *legacy_set_owner;
     FirmwareVersionFormat version{};
     REQUIRE(legacy_set.GetFirmwareVersion2(&version).IsSuccess());
     CHECK(version.major == HLE::ApiVersion::HOS_VERSION_MAJOR);
@@ -686,11 +740,10 @@ TEST_CASE("System data is selected before NS loads fonts and SET serves firmware
         fsc.GetSystemNANDContentDirectory()->GetSubdirectory("registered");
     REQUIRE(registered);
     WriteLegacyRecord(registered, VersionTitle, VersionRomFS(7, 5), 1);
-    WriteLegacyRecord(registered, static_cast<u64>(Service::NS::FontArchives::Standard),
-                      FontRomFS(1, 0), 2);
     fsc.GetSystemNANDContents()->Refresh();
 
-    Kernel::KThread client{kernel};
+    const auto client_owner = std::make_unique<Kernel::KThread>(kernel);
+    Kernel::KThread& client = *client_owner;
     Kernel::KAutoObject::Create(&client);
     REQUIRE(Kernel::KThread::InitializeDummyThread(system, &client, &*context.process).IsSuccess());
     SCOPE_EXIT {
@@ -699,7 +752,8 @@ TEST_CASE("System data is selected before NS loads fonts and SET serves firmware
         kernel.UnregisterKernelObject(&client);
     };
     std::optional<std::jthread> server_thread;
-    Service::ServerManager server{system};
+    const auto server_owner = std::make_unique<Service::ServerManager>(system);
+    Service::ServerManager& server = *server_owner;
     server_thread.emplace(
         kernel.RunOnHostCoreProcess("font-data-test", [&] { server.LoopProcess(); }));
     const auto manager = std::make_shared<Service::SessionRequestManager>(kernel, server);
@@ -728,7 +782,19 @@ TEST_CASE("System data is selected before NS loads fonts and SET serves firmware
 
     constexpr auto standard = SharedFontType::JapanUSEuropeStandard;
     constexpr auto korean = SharedFontType::KoreanHangul;
-    IPlatformServiceManager legacy_ns{system, "pl:u"};
+    u32 synthesized_size{};
+    {
+        const auto missing_firmware_font = std::make_unique<IPlatformServiceManager>(system, "pl:u");
+        synthesized_size = font_query(*missing_firmware_font, 2010, standard);
+        REQUIRE(synthesized_size > 0);
+    }
+
+    constexpr auto standard_title = static_cast<u64>(Service::NS::FontArchives::Standard);
+    const auto standard_nca = WriteLegacyRecord(registered, standard_title, FontRomFS(1, 0), 2);
+    auto* nand = fsc.GetSystemNANDContents();
+    nand->Refresh();
+    const auto legacy_ns_owner = std::make_unique<IPlatformServiceManager>(system, "pl:u");
+    IPlatformServiceManager& legacy_ns = *legacy_ns_owner;
     REQUIRE(legacy_set.GetFirmwareVersion2(&version).IsSuccess());
     CHECK(version.major == 7);
     CHECK(version.revision_minor == 5);
@@ -740,8 +806,12 @@ TEST_CASE("System data is selected before NS loads fonts and SET serves firmware
         {SystemDataAsset::FontStandard, FontRomFS(3, 0)},
         {SystemDataAsset::FontKorean, std::make_shared<FileSys::VectorVfsDirectory>()},
     });
-    IPlatformServiceManager native_ns{system, "pl:u", isolated.get()};
-    ISystemSettingsServer native_set{system, std::move(isolated)};
+    const auto native_ns_owner =
+        std::make_unique<IPlatformServiceManager>(system, "pl:u", isolated.get());
+    IPlatformServiceManager& native_ns = *native_ns_owner;
+    const auto native_set_owner =
+        std::make_unique<ISystemSettingsServer>(system, std::move(isolated));
+    ISystemSettingsServer& native_set = *native_set_owner;
     REQUIRE(native_set.GetFirmwareVersion2(&version).IsSuccess());
     CHECK(version.major == 23);
     CHECK(version.revision_minor == 9);
@@ -754,8 +824,12 @@ TEST_CASE("System data is selected before NS loads fonts and SET serves firmware
     auto missing = std::make_shared<const SystemDataView>(SystemDataView::Records{
         {SystemDataAsset::FontKorean, FontRomFS(2, 4)},
     });
-    IPlatformServiceManager missing_ns{system, "pl:u", missing.get()};
-    ISystemSettingsServer missing_set{system, std::move(missing)};
+    const auto missing_ns_owner =
+        std::make_unique<IPlatformServiceManager>(system, "pl:u", missing.get());
+    IPlatformServiceManager& missing_ns = *missing_ns_owner;
+    const auto missing_set_owner =
+        std::make_unique<ISystemSettingsServer>(system, std::move(missing));
+    ISystemSettingsServer& missing_set = *missing_set_owner;
     CHECK(missing_set.GetFirmwareVersion2(&version) == FileSys::ResultTargetNotFound);
     CHECK(version.major == 23);
     CHECK(font_query(missing_ns, 2010, standard) == 0);
@@ -766,6 +840,18 @@ TEST_CASE("System data is selected before NS loads fonts and SET serves firmware
     REQUIRE(legacy_set.GetFirmwareVersion2(&version).IsSuccess());
     CHECK(version.major == 7);
     CHECK(font_query(legacy_ns, 2, standard) == 4);
+
+    const u64_le invalid_header_size{0};
+    REQUIRE(standard_nca->WriteObject(invalid_header_size, LegacyRomFSOffset) ==
+            sizeof(invalid_header_size));
+    const auto installed = nand->GetEntry(standard_title, FileSys::ContentRecordType::Data);
+    REQUIRE(installed);
+    const auto malformed_romfs = installed->GetRomFS();
+    REQUIRE(malformed_romfs);
+    REQUIRE_FALSE(FileSys::ExtractRomFS(malformed_romfs));
+
+    const auto unreadable_firmware_font = std::make_unique<IPlatformServiceManager>(system, "pl:u");
+    CHECK(font_query(*unreadable_firmware_font, 2010, standard) == synthesized_size);
 }
 
 TEST_CASE("The startup time-zone mount never substitutes legacy system data",
@@ -1113,4 +1199,282 @@ TEST_CASE("Strict FSP binds its caller and only serves exact read-only system da
 
     REQUIRE(read(legacy, 2, offset, 1, 1) == ResultSuccess.raw);
     CHECK(owner->GetMemory().Read8(output_address) == 0x17);
+}
+
+TEST_CASE("Isolated time-zone mount falls back to UTC or GMT within the isolated archive",
+          "[core][native_home_time_data]") {
+    using FileSys::VectorVfsDirectory;
+    using FileSys::VectorVfsFile;
+    using FileSys::VirtualDir;
+    using FileSys::VirtualFile;
+    using Service::Glue::Time::TimeZoneBinary;
+    using Service::PSC::Time::LocationName;
+
+    ScopedSystemTestContext environment;
+    Core::System system;
+    REQUIRE(system.Initialize());
+    const auto original_zone = Settings::values.time_zone_index.GetValue();
+    SCOPE_EXIT { Settings::values.time_zone_index.SetValue(original_zone); };
+
+    const auto gmt_rule = MakeTimeZoneRule(30);
+    const auto utc_rule = MakeTimeZoneRule(45);
+    const LocationName gmt{"GMT"};
+    const LocationName utc{"UTC"};
+
+    // Configured zone missing from isolated archive -> falls back to GMT when only GMT exists.
+    Settings::values.time_zone_index.SetValue(Settings::TimeZone::Japan);
+    TimeZoneBinary isolated{system};
+    REQUIRE(isolated.Mount(std::make_shared<const SystemDataView>(SystemDataView::Records{
+                {SystemDataAsset::TimeZoneBinary, TimeZoneRomFS("gmt-only", gmt_rule)},
+            })).IsSuccess());
+    CHECK(isolated.GetConfiguredLocation() == gmt);
+    std::span<const u8> rule;
+    size_t rule_size{};
+    REQUIRE(isolated.GetTimeZoneRule(rule, rule_size, gmt).IsSuccess());
+    CHECK(std::ranges::equal(rule, gmt_rule));
+
+    // When both UTC and GMT exist in the isolated archive, fallback prefers UTC.
+    const auto utc_and_gmt_zoneinfo = std::make_shared<VectorVfsDirectory>(
+        std::vector<VirtualFile>{
+            std::make_shared<VectorVfsFile>(utc_rule, "UTC"),
+            std::make_shared<VectorVfsFile>(gmt_rule, "GMT"),
+        },
+        std::vector<VirtualDir>{}, "zoneinfo");
+    const auto utc_and_gmt = std::make_shared<VectorVfsDirectory>(
+        std::vector<VirtualFile>{
+            std::make_shared<VectorVfsFile>(std::vector<u8>{'u', 't', 'c'}, "version.txt"),
+            std::make_shared<VectorVfsFile>(
+                std::vector<u8>{'U', 'T', 'C', '\n', 'G', 'M', 'T', '\n'}, "binaryList.txt"),
+        },
+        std::vector<VirtualDir>{utc_and_gmt_zoneinfo});
+    REQUIRE(isolated.Mount(std::make_shared<const SystemDataView>(SystemDataView::Records{
+                {SystemDataAsset::TimeZoneBinary, utc_and_gmt},
+            })).IsSuccess());
+    CHECK(isolated.GetConfiguredLocation() == utc);
+    REQUIRE(isolated.GetTimeZoneRule(rule, rule_size, utc).IsSuccess());
+    CHECK(std::ranges::equal(rule, utc_rule));
+
+    // Auto mode also falls back within the isolated archive regardless of the host zone name.
+    Settings::values.time_zone_index.SetValue(Settings::TimeZone::Auto);
+    const std::string host_auto = Settings::GetTimeZoneString(Settings::TimeZone::Auto);
+    const std::string_view auto_fallback_name = host_auto == "UTC" ? "GMT" : "UTC";
+    const auto& auto_fallback_rule = host_auto == "UTC" ? gmt_rule : utc_rule;
+    const LocationName auto_expected = host_auto == "UTC" ? gmt : utc;
+    const auto auto_zoneinfo = std::make_shared<VectorVfsDirectory>(
+        std::vector<VirtualFile>{
+            std::make_shared<VectorVfsFile>(auto_fallback_rule, std::string{auto_fallback_name}),
+        },
+        std::vector<VirtualDir>{}, "zoneinfo");
+    const std::string auto_list = std::string{auto_fallback_name} + "\n";
+    const auto auto_archive = std::make_shared<VectorVfsDirectory>(
+        std::vector<VirtualFile>{
+            std::make_shared<VectorVfsFile>(std::vector<u8>{'a', 'u', 't', 'o'}, "version.txt"),
+            std::make_shared<VectorVfsFile>(std::vector<u8>(auto_list.begin(), auto_list.end()),
+                                            "binaryList.txt"),
+        },
+        std::vector<VirtualDir>{auto_zoneinfo});
+    REQUIRE(isolated.Mount(std::make_shared<const SystemDataView>(SystemDataView::Records{
+                {SystemDataAsset::TimeZoneBinary, auto_archive},
+            })).IsSuccess());
+    CHECK(isolated.GetConfiguredLocation() == auto_expected);
+
+    // If neither configured zone nor UTC/GMT exists in the isolated archive, Mount still fails.
+    Settings::values.time_zone_index.SetValue(Settings::TimeZone::Japan);
+    auto missing_fallback = TimeZoneRomFS("no-utc-or-gmt", gmt_rule);
+    REQUIRE(missing_fallback->GetSubdirectory("zoneinfo")->DeleteFile("GMT"));
+    CHECK(isolated.Mount(std::make_shared<const SystemDataView>(SystemDataView::Records{
+              {SystemDataAsset::TimeZoneBinary, std::move(missing_fallback)},
+          })) == FileSys::ResultTargetNotFound);
+    CHECK_FALSE(isolated.GetConfiguredLocation());
+}
+
+TEST_CASE("Scratch applets use System's scratch ProfileManager without touching shared profiles",
+          "[core][native_home_accounts]") {
+    using Common::FS::EdenPath;
+    using namespace Service::Account;
+    using namespace Service::AM;
+
+    ScopedSystemTestContext environment;
+    const auto nand = Common::FS::GetEdenPath(EdenPath::NANDDir);
+    const auto avators = nand / "system/save/8000000000000010/su/avators";
+    const auto previous_backend = Settings::values.renderer_backend.GetValue();
+    const auto previous_auto_stub = Settings::values.use_auto_stub.GetValue();
+    const auto previous_user = Settings::values.current_user.GetValue();
+    Settings::values.renderer_backend.SetValue(Settings::RendererBackend::Null);
+    Settings::values.use_auto_stub.SetValue(true);
+    SCOPE_EXIT {
+        Settings::values.current_user.SetValue(previous_user);
+        Settings::values.use_auto_stub.SetValue(previous_auto_stub);
+        Settings::values.renderer_backend.SetValue(previous_backend);
+    };
+
+    const auto run_scratch_checks = [&](const Common::UUID& forbidden_legacy_id,
+                                        const Common::UUID& forbidden_default_id,
+                                        int configured_user_index) {
+        Settings::values.current_user.SetValue(configured_user_index);
+        const auto before = SnapshotProfile(nand);
+
+        Core::System scratch{ProfileStorage::Scratch};
+        const auto scratch_uuid = scratch.GetProfileManager().GetCurrentUser();
+        REQUIRE(scratch_uuid.has_value());
+        REQUIRE(scratch_uuid->IsValid());
+        CHECK(*scratch_uuid != forbidden_legacy_id);
+        CHECK(*scratch_uuid != forbidden_default_id);
+
+        // 1. DefaultProfileSelectApplet uses System's scratch ProfileManager.
+        std::optional<Common::UUID> selected_uuid;
+        Core::Frontend::DefaultProfileSelectApplet default_applet{scratch.GetProfileManager()};
+        default_applet.SelectProfile(
+            [&](std::optional<Common::UUID> uuid) { selected_uuid = uuid; }, {});
+        REQUIRE(selected_uuid.has_value());
+        CHECK(*selected_uuid == *scratch_uuid);
+
+        // 2 & 3. ILibraryAppletSelfAccessor::GetMainAppletAvailableUsers and
+        // ILibraryAppletAccessor::PopOutData both resolve through System's ProfileManager.
+        IpcTestWindow window;
+        REQUIRE(scratch.Initialize());
+        auto& kernel = scratch.Kernel();
+        Kernel::KThread bootstrap{kernel};
+        REQUIRE(Kernel::KThread::InitializeDummyThread(scratch, &bootstrap, nullptr).IsSuccess());
+        kernel.SetCurrentEmuThread(&bootstrap);
+        SCOPE_EXIT {
+            kernel.SetCurrentEmuThread(nullptr);
+            kernel.UnregisterKernelObject(&bootstrap);
+        };
+        REQUIRE(scratch.InitializeForGpuReplay(window, 0) == Core::SystemResultStatus::Success);
+        SCOPE_EXIT { scratch.ShutdownMainProcess(); };
+
+        auto* process = Kernel::KProcess::Create(kernel);
+        REQUIRE(process);
+        REQUIRE(process->LoadFromMetadata(kernel, FileSys::ProgramMetadata::GetDefault(), 0x1000,
+                                          {}, 0)
+                    .IsSuccess());
+        Kernel::KProcess::Register(kernel, process);
+        SCOPE_EXIT { process->Close(kernel); };
+
+        Kernel::KScopedResourceReservation reservation{
+            kernel, process, Kernel::LimitableResource::ThreadCountMax};
+        REQUIRE(reservation.Succeeded());
+        auto* client = Kernel::KThread::Create(kernel);
+        REQUIRE(client);
+        REQUIRE(Kernel::KThread::InitializeUserThread(scratch, client, {}, 0, {}, 44, 0, process)
+                    .IsSuccess());
+        reservation.Commit();
+        Kernel::KThread::Register(kernel, client);
+        SCOPE_EXIT {
+            kernel.GlobalSchedulerContext().RemoveThread(client);
+            client->Close(kernel);
+        };
+
+        Kernel::KProcessAddress heap{};
+        REQUIRE(process->GetPageTable().SetMaxHeapSize(0x4000).IsSuccess());
+        REQUIRE(process->GetPageTable().SetHeapSize(&heap, 0x4000).IsSuccess());
+        const auto buffer_address = GetInteger(heap);
+        const auto tls = GetInteger(client->GetTlsAddress());
+        auto& memory = process->GetMemory();
+
+        Kernel::KServerSession session{kernel};
+        Service::ServerManager server{scratch};
+        server.SkipLoop();
+
+        auto applet =
+            std::make_shared<Applet>(scratch, std::make_unique<Service::Process>(scratch), false);
+        applet->applet_id = AppletId::ProfileSelect;
+        auto broker = std::make_shared<AppletDataBroker>(scratch);
+        applet->caller_applet_broker = broker;
+
+        // 2. ILibraryAppletSelfAccessor::GetMainAppletAvailableUsers (cmd 110)
+        {
+            auto mgr = std::make_shared<Service::SessionRequestManager>(kernel, server);
+            mgr->SetSessionHandler(std::make_shared<ILibraryAppletSelfAccessor>(scratch, applet));
+
+            std::array<u32_le, IPC::COMMAND_BUFFER_LENGTH> words{};
+            IPC::CommandHeader header{};
+            header.type.Assign(IPC::CommandType::Request);
+            header.num_buf_b_descriptors.Assign(1);
+            header.data_size.Assign(8);
+            std::memcpy(words.data(), &header, sizeof(header));
+            IPC::BufferDescriptorABW out_buf{};
+            out_buf.size_bits_0_31 = static_cast<u32>(8 * sizeof(Common::UUID));
+            out_buf.address_bits_0_31 = static_cast<u32>(buffer_address);
+            out_buf.address_bits_32_35.Assign(static_cast<u32>((buffer_address >> 32) & 0xf));
+            out_buf.address_bits_36_38.Assign(static_cast<u32>((buffer_address >> 36) & 0x7));
+            std::memcpy(words.data() + 2, &out_buf, sizeof(out_buf));
+            words[8] = 0x49434653; // SFCI
+            words[10] = 110;       // GetMainAppletAvailableUsers
+            memory.WriteBlock(tls, words.data(), sizeof(words));
+
+            Service::HLERequestContext ctx{kernel, memory, &session, client};
+            ctx.SetSessionRequestManager(mgr);
+            REQUIRE(ctx.PopulateFromIncomingCommandBuffer(words.data()).IsSuccess());
+            REQUIRE(mgr->CompleteSyncRequest(&session, ctx).IsSuccess());
+            memory.ReadBlock(tls, words.data(), sizeof(words));
+            REQUIRE(words[6] == ResultSuccess.raw);
+            CHECK((words[8] & 0xff) == 1);
+            CHECK(static_cast<s32>(words[9]) == 1);
+            Common::UUID returned_uuid{};
+            memory.ReadBlock(buffer_address, &returned_uuid, sizeof(returned_uuid));
+            CHECK(returned_uuid == *scratch_uuid);
+        }
+
+        // 3. ILibraryAppletAccessor::PopOutData (cmd 101) fills empty ProfileSelect UUID from
+        // System's scratch ProfileManager.
+        {
+            Frontend::UiReturnArg empty_arg{};
+            auto storage_impl = CreateStorage(std::vector<u8>(sizeof(empty_arg), 0));
+            broker->GetOutData().Push(kernel, std::make_shared<IStorage>(scratch, storage_impl));
+
+            auto mgr = std::make_shared<Service::SessionRequestManager>(kernel, server);
+            mgr->SetSessionHandler(std::make_shared<ILibraryAppletAccessor>(scratch, broker, applet));
+            mgr->ConvertToDomain();
+
+            std::array<u32_le, IPC::COMMAND_BUFFER_LENGTH> words{};
+            IPC::CommandHeader header{};
+            header.type.Assign(IPC::CommandType::Request);
+            header.data_size.Assign(12);
+            std::memcpy(words.data(), &header, sizeof(header));
+            IPC::DomainMessageHeader domain{};
+            domain.command.Assign(IPC::DomainMessageHeader::CommandType::SendMessage);
+            domain.size.Assign(4 * sizeof(u32));
+            domain.object_id = 1;
+            std::memcpy(words.data() + 4, &domain, sizeof(domain));
+            words[8] = 0x49434653; // SFCI
+            words[10] = 101;       // PopOutData
+            memory.WriteBlock(tls, words.data(), sizeof(words));
+
+            Service::HLERequestContext ctx{kernel, memory, &session, client};
+            ctx.SetSessionRequestManager(mgr);
+            REQUIRE(ctx.PopulateFromIncomingCommandBuffer(words.data()).IsSuccess());
+            REQUIRE(mgr->CompleteSyncRequest(&session, ctx).IsSuccess());
+            memory.ReadBlock(tls, words.data(), sizeof(words));
+            REQUIRE(words[10] == ResultSuccess.raw);
+
+            Frontend::UiReturnArg updated_arg{};
+            storage_impl->Read(0, &updated_arg, sizeof(updated_arg));
+            CHECK(updated_arg.result == 0);
+            CHECK(updated_arg.uuid_selected == *scratch_uuid);
+        }
+
+        CHECK(Settings::values.current_user.GetValue() == configured_user_index);
+        CHECK(SnapshotProfile(nand) == before);
+    };
+
+    // Case A: No profiles.dat exists on disk; scratch must not create one or reset current_user.
+    REQUIRE_FALSE(std::filesystem::exists(avators / "profiles.dat"));
+    run_scratch_checks(Common::InvalidUUID, Common::InvalidUUID, 7);
+    CHECK_FALSE(std::filesystem::exists(avators / "profiles.dat"));
+
+    // Case B: profiles.dat exists with legacy users; scratch must never hand back legacy IDs.
+    const auto legacy_id = Common::UUID::MakeRandomWithSeed(91);
+    Common::UUID legacy_default_id{};
+    {
+        Core::System legacy;
+        auto& profiles = legacy.GetProfileManager();
+        legacy_default_id = profiles.GetUser(0).value_or(Common::InvalidUUID);
+        REQUIRE(legacy_default_id.IsValid());
+        REQUIRE(profiles.CreateNewUser(legacy_id, "LegacyOnly").IsSuccess());
+        profiles.WriteUserSaveFile();
+        REQUIRE(std::filesystem::exists(avators / "profiles.dat"));
+    }
+    run_scratch_checks(legacy_id, legacy_default_id, 1);
 }

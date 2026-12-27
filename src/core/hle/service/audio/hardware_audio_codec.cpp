@@ -3,10 +3,13 @@
 
 #include <algorithm>
 #include <chrono>
+#include <cstdlib>
 #include <cstring>
+#include <iterator>
 #include <limits>
 #include <new>
 #include <optional>
+#include <string>
 #include <vector>
 
 #include "common/logging.h"
@@ -40,6 +43,18 @@ void ReplyError(HLERequestContext& ctx, Result result) {
     IPC::ResponseBuilder reply{ctx, 2};
     reply.Push(result);
 }
+
+// EDEN_NX2_HWACOD_TRACE=1 logs instance lifecycles and, about once a second, each manager's tasks
+// by instance, so a stream that stops getting input shows up while the others keep going.
+bool TraceEnabled() {
+    static const bool enabled = std::getenv("EDEN_NX2_HWACOD_TRACE") != nullptr;
+    return enabled;
+}
+
+struct InstanceTrace {
+    u32 tasks, resets, errors;
+    u64 total_tasks;
+};
 }
 
 namespace Hwacod {
@@ -59,11 +74,12 @@ Result ValidateRequest(std::span<const u32> words, bool domain, RequestShape sha
         R_UNLESS(words.size() > offset, ResultInvalidArgument);
         IPC::HandleDescriptorHeader handles{};
         handles.raw_high = words[offset++];
-        R_UNLESS(handles.send_current_pid == 0 && handles.num_handles_to_move == 0 &&
+        R_UNLESS((handles.send_current_pid != 0) == shape.send_pid &&
+                     handles.num_handles_to_move == 0 &&
                      handles.num_handles_to_copy == shape.copy_handles, ResultInvalidHandle);
-        offset += shape.copy_handles;
+        offset += (shape.send_pid ? 2 : 0) + shape.copy_handles;
     } else {
-        R_UNLESS(shape.copy_handles == 0, ResultInvalidHandle);
+        R_UNLESS(shape.copy_handles == 0 && !shape.send_pid, ResultInvalidHandle);
     }
     const u32 nx = header.num_buf_x_descriptors;
     const u32 na = header.num_buf_a_descriptors;
@@ -389,6 +405,9 @@ struct IHardwareAudioCodecManagerSession::Impl {
     bool locked{}, faulted{};
     u16 tag{};
     u32 logged_batches{}, logged_errors{};
+    std::vector<InstanceTrace> trace;
+    u32 trace_batches{};
+    std::chrono::steady_clock::time_point trace_start;
     u64 address{}, size{}, ring{};
     Hwacod::SharedMemoryWire layout{};
     Hwacod::BatchState batch;
@@ -445,6 +464,10 @@ Result IHardwareAudioCodecManagerSession::Initialize(
     R_TRY(p.batch.Initialize(layout.io_count, p.tag));
     p.instances.resize(layout.instance_count);
     p.live.resize(layout.instance_count);
+    if (TraceEnabled()) {
+        p.trace.resize(layout.instance_count);
+        p.trace_start = std::chrono::steady_clock::now();
+    }
     p.event = p.context.CreateEvent("hwacod completion");
     R_UNLESS(p.event, ResultOutOfSessions);
     auto& memory = process->GetMemory();
@@ -510,6 +533,14 @@ Result IHardwareAudioCodecManagerSession::InitializeInstance(
     p.instances[id] = std::move(decoder);
     p.live[id] = 1;
     ++p.batch.State().live_instances;
+    if (!p.trace.empty()) {
+        p.trace[id].total_tasks = 0;
+        LOG_INFO(Service_Audio,
+                 "hwacod tag={} instance {} initialized: kind {}, {} Hz, {} channels, {} samples per "
+                 "frame, {} streams ({} coupled)",
+                 p.tag, id, static_cast<u32>(config.kind), config.rate, config.channels,
+                 config.frame_samples, config.streams, config.coupled);
+    }
     R_SUCCEED();
 }
 
@@ -521,6 +552,10 @@ Result IHardwareAudioCodecManagerSession::FinalizeInstance(u32 id) {
     p.instances[id].reset();
     p.live[id] = 0;
     --p.batch.State().live_instances;
+    if (!p.trace.empty()) {
+        LOG_INFO(Service_Audio, "hwacod tag={} instance {} finalized after {} tasks", p.tag, id,
+                 p.trace[id].total_tasks);
+    }
     R_SUCCEED();
 }
 
@@ -572,6 +607,13 @@ Result IHardwareAudioCodecManagerSession::Execute(InBuffer<BufferAttr_HipcAutoSe
         if (task.notify) {
             p.event->Signal(system.Kernel());
         }
+        if (!p.trace.empty()) {
+            auto& trace = p.trace[task.instance];
+            ++trace.tasks;
+            ++trace.total_tasks;
+            trace.resets += task.reset;
+            trace.errors += result.IsFailure() ? 1 : 0;
+        }
         if (result.IsSuccess()) {
             ++successful;
             output_total += output_bytes;
@@ -589,6 +631,39 @@ Result IHardwareAudioCodecManagerSession::Execute(InBuffer<BufferAttr_HipcAutoSe
         LOG_INFO(Service_Audio, "hwacod completed tag={} tasks={} decoded={} errors={} pcm_bytes={} producer={}",
                  p.tag, tasks.size(), successful, failed, output_total, p.batch.State().write_index);
     }
+    if (!p.trace.empty()) {
+        ++p.trace_batches;
+        const auto now = std::chrono::steady_clock::now();
+        if (now - p.trace_start >= std::chrono::seconds{1}) {
+            std::string active;
+            u32 window_tasks{}, window_errors{};
+            for (size_t id = 0; id < p.trace.size(); ++id) {
+                auto& trace = p.trace[id];
+                if (trace.tasks == 0) {
+                    continue;
+                }
+                window_tasks += trace.tasks;
+                window_errors += trace.errors;
+                fmt::format_to(std::back_inserter(active), " {}:{}", id, trace.tasks);
+                if (trace.resets) {
+                    fmt::format_to(std::back_inserter(active), "r{}", trace.resets);
+                }
+                if (trace.errors) {
+                    fmt::format_to(std::back_inserter(active), "e{}", trace.errors);
+                }
+                trace.tasks = trace.resets = trace.errors = 0;
+            }
+            const auto& state = p.batch.State();
+            LOG_INFO(Service_Audio,
+                     "hwacod tag={} in {:.1f} s: {} batches, {} tasks, {} errors, {} live instances, "
+                     "{} completions not consumed; instance:tasks{}",
+                     p.tag, std::chrono::duration<double>(now - p.trace_start).count(),
+                     p.trace_batches, window_tasks, window_errors, state.live_instances,
+                     state.outstanding, active);
+            p.trace_batches = 0;
+            p.trace_start = now;
+        }
+    }
     R_SUCCEED();
 }
 
@@ -597,7 +672,10 @@ IClientSession::IClientSession(Core::System& system_, std::shared_ptr<HardwareAu
     static const FunctionInfo functions[] = {
         {0, &IClientSession::Dispatch, "GetInstanceSize"},
         {1, &IClientSession::Dispatch, "GetManagerSize"},
+        {2, &IClientSession::Dispatch, "GetInstanceSizeEx"},
+        {3, &IClientSession::Dispatch, "GetManagerSizeEx"},
         {10, &IClientSession::Dispatch, "OpenManager"},
+        {11, &IClientSession::Dispatch, "OpenManagerEx"},
     };
     RegisterHandlers(functions);
 }
@@ -617,9 +695,24 @@ void IClientSession::Dispatch(HLERequestContext& ctx) {
                 CmifReplyWrap<true, &IClientSession::GetManagerSize>(ctx);
             }
             break;
+        case 2:
+            if (GuardHardwareAudioCodecRequest(ctx, {4, 0, Hwacod::InputBuffer::Parameter})) {
+                CmifReplyWrap<true, &IClientSession::GetInstanceSizeEx>(ctx);
+            }
+            break;
+        case 3:
+            if (GuardHardwareAudioCodecRequest(ctx, {8, 0, Hwacod::InputBuffer::None})) {
+                CmifReplyWrap<true, &IClientSession::GetManagerSizeEx>(ctx);
+            }
+            break;
         case 10:
             if (GuardHardwareAudioCodecRequest(ctx, {0x80, 2, Hwacod::InputBuffer::None})) {
                 CmifReplyWrap<true, &IClientSession::OpenManager>(ctx);
+            }
+            break;
+        case 11:
+            if (GuardHardwareAudioCodecRequest(ctx, {0x90, 2, Hwacod::InputBuffer::None, true})) {
+                CmifReplyWrap<true, &IClientSession::OpenManagerEx>(ctx);
             }
             break;
         }
@@ -638,6 +731,17 @@ Result IClientSession::GetManagerSize(Out<u32> bytes, u32 io_count) {
     R_RETURN(Hwacod::GetManagerSize(io_count, *bytes));
 }
 
+Result IClientSession::GetInstanceSizeEx(Out<u32> bytes,
+                                         InBuffer<BufferAttr_HipcPointer> parameters, u32 version) {
+    LOG_DEBUG(Service_Audio, "hwacod instance size: version={}", version);
+    R_RETURN(GetInstanceSize(bytes, parameters));
+}
+
+Result IClientSession::GetManagerSizeEx(Out<u32> bytes, u32 io_count, u32 version) {
+    LOG_INFO(Service_Audio, "hwacod manager size: io={} version={}", io_count, version);
+    R_RETURN(GetManagerSize(bytes, io_count));
+}
+
 Result IClientSession::OpenManager(
     Out<u32> tag, OutCopyHandle<Kernel::KReadableEvent> event,
     Out<SharedPointer<IHardwareAudioCodecManagerSession>> child, Hwacod::SharedMemoryWire layout,
@@ -650,6 +754,18 @@ Result IClientSession::OpenManager(
     *event = manager->GetEvent();
     *child = std::move(manager);
     R_SUCCEED();
+}
+
+Result IClientSession::OpenManagerEx(
+    Out<u32> tag, OutCopyHandle<Kernel::KReadableEvent> event,
+    Out<SharedPointer<IHardwareAudioCodecManagerSession>> child, Hwacod::SharedMemoryWire layout,
+    u32 version, u64 transfer_size, u64 process_address, u64 process_size, u64 properties,
+    ClientProcessId, InCopyHandle<Kernel::KTransferMemory> transfer,
+    InCopyHandle<Kernel::KProcess> process) {
+    LOG_INFO(Service_Audio, "hwacod open manager: version={} layout={} properties={:#x}", version,
+             layout.version, properties);
+    R_RETURN(OpenManager(tag, event, child, layout, transfer_size, process_address, process_size,
+                         properties, transfer, process));
 }
 
 }

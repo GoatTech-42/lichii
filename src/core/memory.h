@@ -24,12 +24,16 @@ struct PageTable;
 } // namespace Common
 
 namespace Core {
+class HvVm;
 class System;
 class GPUDirtyMemoryManager;
 } // namespace Core
 
 namespace Kernel {
 class KProcess;
+namespace Svc {
+enum class CreateProcessFlag : u32;
+}
 } // namespace Kernel
 
 namespace Tegra {
@@ -37,6 +41,10 @@ class MemoryManager;
 }
 
 namespace Core::Memory {
+
+#ifdef LICHII_ENABLE_VTX_HLE
+class PageTracker;
+#endif
 
 /// Counts unmapped reads on this host thread since the CPU callbacks last checked (debug aid).
 u32& UnmappedReadFlag();
@@ -76,13 +84,19 @@ public:
      * Resets the state of the Memory system.
      */
     void Reset();
+    void Release();
 
     /**
      * Changes the currently active page table to that of the given process instance.
      *
      * @param process The process to use the page table of.
      */
-    void SetCurrentPageTable(Kernel::KProcess& process);
+    void SetCurrentPageTable(Kernel::KProcess& process, Kernel::Svc::CreateProcessFlag flags = {});
+
+#ifdef HAS_HYPERVISOR
+    std::shared_ptr<Core::HvVm> GetHypervisor() const;
+    void ReleaseHypervisor();
+#endif
 
     /**
      * Maps an allocated buffer onto a region of the emulated process address space.
@@ -491,6 +505,17 @@ public:
      */
     void RasterizerArmReadTraps(Common::ProcessAddress vaddr, u64 size);
 
+    /// Whether any page in `[vaddr, vaddr + size)` currently has an armed software or hardware
+    /// rasterizer read trap.
+    [[nodiscard]] bool IsReadTrapArmed(Common::ProcessAddress vaddr, u64 size) const;
+
+    /// True when all cached pages share uniform host permission (so delta=+1 VirtualProtect
+    /// runs can safely bridge already-cached interior/gap pages into a single syscall).
+    [[nodiscard]] bool CanBridgeCachedProtection() const noexcept;
+
+    /// Monotonic counter incremented on every guest page mapping/unmapping/protection update.
+    [[nodiscard]] u64 GetMapGeneration() const noexcept;
+
     /**
      * Marks each page within the specified address range as debug or non-debug.
      * Debug addresses are not accessible from fastmem pointers.
@@ -505,10 +530,31 @@ public:
     void SetGPUDirtyManagers(std::span<Core::GPUDirtyMemoryManager> managers);
 
     bool InvalidateNCE(Common::ProcessAddress vaddr, size_t size);
+#ifdef HAS_NATIVE_PAGE_PROTECTION
+    /// Returns the retry key when the access was made possible, and nothing when it was refused.
+    /// guest_unmapped tells a page the guest never mapped from one it mapped without this
+    /// access, which is what lets the caller apply the memory-abort fallback to the first but
+    /// not the second.
+    std::optional<u64> RecoverNceAccess(u64 fault_address, bool write,
+                                        std::optional<u64> prior_trap,
+                                        bool* guest_unmapped = nullptr);
+#endif
 
     bool InvalidateSeparateHeap(void* fault_address);
 
+#ifdef LICHII_ENABLE_VTX_HLE
+    void EnablePageTracker();
+    Core::Memory::PageTracker& PageTracker();
+    [[nodiscard]] bool TryReadNormalPage(Common::ProcessAddress addr, void* dst, size_t size) const;
+    bool WriteBlockUntracked(Common::ProcessAddress dest_addr, const void* src_buffer, size_t size);
+    void PrepareHostWrite(Common::ProcessAddress dest_addr, size_t size);
+    void NotifyHostWrite(Common::ProcessAddress dest_addr, size_t size);
+#endif
+
 private:
+#ifdef LICHII_ENABLE_VTX_HLE
+    friend class Core::Memory::PageTracker;
+#endif
     Core::System& system;
 
     struct Impl;
