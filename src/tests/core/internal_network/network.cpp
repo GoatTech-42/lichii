@@ -2,6 +2,7 @@
 
 #include <array>
 #include <chrono>
+#include <csignal>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -10,6 +11,7 @@
 #include <thread>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include "common/fs/path_util.h"
 #include "common/logging.h"
@@ -17,6 +19,7 @@
 #include "core/internal_network/network.h"
 #include "core/internal_network/sockets.h"
 #include "tests/common/restore_eden_path.h"
+#include "tests/common/test_log.h"
 
 TEST_CASE("Network::Errors", "[core]") {
     Network::NetworkInstance network_instance; // initialize network
@@ -151,27 +154,82 @@ TEST_CASE("Network::UnconnectedUdpIgnoresPortUnreachable", "[core][sockets]") {
     CHECK(socket.RecvFrom(0, buffer, nullptr) == std::pair{1, Network::Errno::SUCCESS});
 }
 
+#ifndef _WIN32
+namespace {
+volatile std::sig_atomic_t broken_pipes = 0;
+} // namespace
+
+TEST_CASE("Network::SendAfterTheConnectionEnded", "[core][sockets]") {
+    // Both sends fail with EPIPE. SIGPIPE would end the emulator, so here it is only counted.
+    const bool send_to = GENERATE(false, true);
+    const bool peer_left = GENERATE(false, true);
+    CAPTURE(send_to, peer_left);
+    struct sigaction count{};
+    struct sigaction previous{};
+    count.sa_handler = [](int) { broken_pipes = broken_pipes + 1; };
+    REQUIRE(sigaction(SIGPIPE, &count, &previous) == 0);
+    SCOPE_EXIT {
+        sigaction(SIGPIPE, &previous, nullptr);
+    };
+    broken_pipes = 0;
+
+    Network::NetworkInstance network_instance;
+    Network::Socket listener;
+    Network::Socket socket;
+    for (Network::Socket* each : {&listener, &socket}) {
+        REQUIRE(each->Initialize(Network::Domain::INET, Network::Type::STREAM,
+                                 Network::Protocol::TCP) == Network::Errno::SUCCESS);
+    }
+    REQUIRE(listener.Bind({Network::Domain::INET, {127, 0, 0, 1}, 0}) == Network::Errno::SUCCESS);
+    REQUIRE(listener.Listen(1) == Network::Errno::SUCCESS);
+    REQUIRE(socket.Connect(listener.GetSockName().first) == Network::Errno::SUCCESS);
+    const auto accepted = listener.Accept();
+    REQUIRE(accepted.second == Network::Errno::SUCCESS);
+    if (peer_left) {
+        REQUIRE(accepted.first.socket->Close() == Network::Errno::SUCCESS);
+    } else {
+        REQUIRE(socket.Shutdown(Network::ShutdownHow::WR) == Network::Errno::SUCCESS);
+    }
+
+    // Once the peer has left, some sends can still succeed or fail another way first.
+    const std::array<u8, 1> data{'x'};
+    std::pair<s32, Network::Errno> result;
+    for (int i = 0; i < 200; ++i) {
+        result = send_to ? socket.SendTo(0, data, nullptr) : socket.Send(data, 0);
+        if (result.second == Network::Errno::PIPE) {
+            break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds{10});
+    }
+    CHECK(result == std::pair{-1, Network::Errno::PIPE});
+    CHECK(broken_pipes == 0);
+}
+#endif
+
 TEST_CASE("Network::DefaultProtocol", "[core][sockets]") {
-    using namespace std::chrono_literals;
-    namespace fs = std::filesystem;
     // Protocol 0 (IP) asks the host for its default protocol: Ocarina of Time's boot probe opens
     // an INET6 datagram socket with it. Outside FreeBSD it reached 0 only through the
     // unimplemented path, which logged a critical line at every boot.
     Network::NetworkInstance network_instance;
-    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
-    const auto original = Common::FS::GetEdenPath(Common::FS::EdenPath::LogDir);
-    const fs::path dir = fs::temp_directory_path() / ("lichii-protocol-ip-test-" + stamp);
-    REQUIRE(fs::create_directories(dir));
-    Common::FS::SetEdenPath(Common::FS::EdenPath::LogDir, dir);
+    Tests::InitializeTestLog();
+    Common::Log::SetRingCapacity(1024);
     SCOPE_EXIT {
-        Tests::RestoreEdenPath(Common::FS::EdenPath::LogDir, original);
+        Common::Log::SetRingCapacity(0);
     };
-    Common::Log::Initialize(); // keeps the backend another test made
-    Common::Log::Start();
-
+    // Markers around the sockets: the end one shows the ring caught this test's lines, so the
+    // check below can't pass on an empty ring, and only lines between them are checked.
+    const auto stamp = std::to_string(std::chrono::steady_clock::now().time_since_epoch().count());
     const std::string begin = "protocol ip begin " + stamp;
     const std::string end = "protocol ip end " + stamp;
     LOG_INFO(Network, "{}", begin);
+    u64 after = 0;
+    for (const auto& line : Common::Log::ReadRing(0)) {
+        if (line.text.find(begin) != std::string::npos) {
+            after = line.sequence;
+        }
+    }
+    REQUIRE(after != 0);
+
     Network::Socket v4;
     CHECK(v4.Initialize(Network::Domain::INET, Network::Type::DGRAM, Network::Protocol::IP) ==
           Network::Errno::SUCCESS);
@@ -182,17 +240,14 @@ TEST_CASE("Network::DefaultProtocol", "[core][sockets]") {
     INFO("host IPv6 socket: " << has_v6);
     LOG_INFO(Network, "{}", end);
 
-    std::string logged;
-    const auto deadline = std::chrono::steady_clock::now() + 5s;
-    while (logged.find(end) == std::string::npos && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(50ms);
-        Common::Log::Flush();
-        std::ifstream in{Common::Log::FilePath(), std::ios::binary};
-        logged.assign(std::istreambuf_iterator<char>{in}, {});
+    bool ended = false;
+    for (const auto& line : Common::Log::ReadRing(after)) {
+        if (line.text.find(end) != std::string::npos) {
+            ended = true;
+            break;
+        }
+        INFO(line.text);
+        CHECK(line.text.find("Unimplemented protocol") == std::string::npos);
     }
-    const auto from = logged.find(begin);
-    const auto to = logged.find(end);
-    REQUIRE(from != std::string::npos);
-    REQUIRE(to != std::string::npos);
-    CHECK(logged.substr(from, to - from).find("Unimplemented protocol") == std::string::npos);
+    REQUIRE(ended);
 }

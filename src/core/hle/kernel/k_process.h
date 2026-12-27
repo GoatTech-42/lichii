@@ -7,6 +7,7 @@
 
 #include <atomic>
 #include <map>
+#include <string_view>
 
 #include "core/arm/arm_interface.h"
 #include "core/file_sys/program_metadata.h"
@@ -176,7 +177,7 @@ public:
                       KMemoryManager::Pool pool, bool immortal);
     Result Initialize(KernelCore& kernel, const Svc::CreateProcessParameter& params, std::span<const u32> user_caps,
                       KResourceLimit* res_limit, KMemoryManager::Pool pool,
-                      KProcessAddress aslr_space_start);
+                      KProcessAddress aslr_space_start, u64 switch2_program_id = 0);
     void Exit(KernelCore& kernel);
 
     const char* GetName() const {
@@ -299,6 +300,11 @@ public:
     bool IsSwitch2() const {
         return m_is_switch2;
     }
+#ifdef HAS_NCE
+    bool UsesNativeExecution() const {
+        return m_page_table.GetBasePageTable().UsesNativeExecution();
+    }
+#endif
 
     bool IsDefaultApplicationSystemResource() const {
         return m_is_default_application_system_resource;
@@ -569,9 +575,14 @@ public:
 public:
     Result LoadFromMetadata(KernelCore& kernel, const FileSys::ProgramMetadata& metadata, std::size_t code_size, KProcessAddress aslr_space_start, size_t aslr_space_offset);
 
-    void LoadModule(KernelCore& kernel, CodeSet code_set, KProcessAddress base_addr);
+    void LoadModule(KernelCore& kernel, CodeSet code_set, KProcessAddress base_addr,
+                    std::string_view module = {}, size_t text_size = 0);
 
     void InitializeInterfaces(KernelCore& kernel);
+
+#ifdef HAS_HYPERVISOR
+    void ReleaseHypervisor();
+#endif
 
     Core::Memory::Memory& GetMemory() {
         return m_memory;
@@ -589,6 +600,7 @@ public:
 
     static void PostDestroy(KernelCore& kernel, uintptr_t arg) {}
 
+    void Destroy(KernelCore& kernel) override;
     void Finalize(KernelCore& kernel) override;
 
     u64 GetIdImpl() const {

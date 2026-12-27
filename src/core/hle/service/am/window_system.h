@@ -63,7 +63,7 @@ private:
     void UpdateCurrentApplicationLocked();
     void NotifyApplicationChangedIfNeeded();
     void PruneTerminatedAppletsLocked();
-    bool RestartAppletProcessLocked(Applet* applet);
+    bool RestartAppletProcessLocked(const std::shared_ptr<Applet>& applet);
     bool LockHomeMenuIntoForegroundLocked();
     void TerminateChildAppletsLocked(Applet* applet);
     bool IsOverlayOpenLocked(const Applet& overlay) const;
@@ -93,6 +93,7 @@ private:
 
     // Applet map by aruid.
     std::map<u64, std::shared_ptr<Applet>> m_applets{};
+    bool m_exit_sent{};
     std::optional<u64> m_pending_application_notification{};
 };
 

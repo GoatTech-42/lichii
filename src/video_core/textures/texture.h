@@ -164,12 +164,27 @@ static_assert(sizeof(TextureHandle) == 4, "TextureHandle has wrong size");
     }
 }
 
+/// Titles whose block-linear surfaces all have the Tegra X1's GOB order, what the GPU draws and
+/// copies as well as the textures the game uploads: NVN2 device flag 0x10000 selects it, and sets
+/// load_store_hint in every texture header. Monolith's Switch 2 Editions (XC2, DE, X and XC3),
+/// Skyrim Anniversary Edition, Animal Crossing: New Horizons' Switch 2 Edition and ARMS (Switch 2).
+[[nodiscard]] constexpr bool UsesMaxwellGobOrder(u64 program_id) {
+    return program_id == 0x0400E95004038001ULL || program_id == 0x0400FF500E34A001ULL ||
+           program_id == 0x0400453019AA8001ULL || program_id == 0x040074F013262001ULL ||
+           program_id == 0x04008C6024BB4000ULL || program_id == 0x04006F8002326000ULL ||
+           program_id == 0x04009B500007C000ULL;
+}
+
+[[nodiscard]] constexpr bool UsesHeaderByteOffsetHandles(bool native_tiling, u64 program_id) {
+    return native_tiling && program_id == 0x04008E001F098000ULL;
+}
+
 /// Some Switch 2 bindless handles (Switch Sports' scenery, read from a uniform register) hold
 /// the texture header's byte offset in the pool, index * 32, where the handle normally has the
-/// index. Read it as an offset only on Switch 2 (native tiling), when the plain index falls past
+/// index. Read it as an offset only for Switch Sports, when the plain index falls past
 /// the pool and the offset lands inside it, so handles that already resolve are left alone.
-[[nodiscard]] constexpr u32 TextureHeaderIndex(u32 index, u32 limit, bool switch2) {
-    if (switch2 && index > limit && index % 32 == 0 && index / 32 <= limit) {
+[[nodiscard]] constexpr u32 TextureHeaderIndex(u32 index, u32 limit, bool byte_offsets) {
+    if (byte_offsets && index > limit && index % 32 == 0 && index / 32 <= limit) {
         return index / 32;
     }
     return index;

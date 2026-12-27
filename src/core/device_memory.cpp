@@ -12,6 +12,11 @@
 #include "common/thread.h"
 #endif
 
+#ifdef HAS_NCE
+#include "common/logging.h"
+#include "common/settings.h"
+#endif
+
 #include "core/device_memory.h"
 #include "hle/kernel/board/nintendo/nx/k_system_control.h"
 
@@ -33,6 +38,31 @@ DeviceMemory::DeviceMemory()
 
 DeviceMemory::~DeviceMemory() = default;
 
+#ifdef HAS_NCE
+u64 DeviceMemory::PrepareNativeExecution(bool has_39bit_address_space) {
+    const bool requested = Settings::values.cpu_backend.GetValue() == Settings::CpuBackend::Nce;
+#ifndef __ANDROID__
+    if (requested && (!Settings::values.use_multi_core.GetValue() ||
+                      Settings::GuestCpuClock() != Settings::CpuClock::Normal ||
+                      Settings::SyncCoreSpeedEnabled() ||
+                      Settings::IsGdbStubEnabled())) {
+        Settings::SetNceEnabled(false);
+        LOG_WARNING(Core, "NCE requires multicore, the normal CPU clock, independent speed "
+                          "control, and no debugger; falling back to Dynarmic");
+        return 0;
+    }
+#endif
+    const bool enabled = requested && has_39bit_address_space && Settings::IsFastmemEnabled() &&
+                         buffer.EnableDirectMappedAddress();
+    Settings::SetNceEnabled(enabled);
+    if (requested && !enabled) {
+        LOG_WARNING(Core, "NCE requires a 64-bit program and a shared 4 KiB fastmem arena inside "
+                          "the 39-bit address space; falling back to Dynarmic");
+    }
+    return enabled ? reinterpret_cast<u64>(buffer.VirtualBasePointer()) : 0;
+}
+#endif
+
 #ifdef _WIN32
 // Windows can't punch holes in the guest memory section, so pages holding only zeros (games clear
 // their heaps while booting: Ocarina leaves ~7 GB) stay resident until they leave the working set.
@@ -52,8 +82,17 @@ void DeviceMemory::TrimZeroPages(std::stop_token stop) {
             std::unique_lock lock{mutex};
             wake.wait_for(lock, stop, interval, [] { return false; });
         }
+        buffer.ReportCommitFaults();
         if (stop.stop_requested()) {
             return;
+        }
+        // Only trim the working set when physical RAM headroom is below 6 GiB: VirtualUnlock
+        // acquires the Windows working-set lock and issues cross-CPU TLB shootdowns that cause
+        // visible frame-pacing stutters when the host already has abundant free RAM.
+        constexpr u64 TrimSkipAvailPhys = u64{6} << 30;
+        if (Common::GetAvailablePhysicalMemory() >= TrimSkipAvailPhys) {
+            interval = 30s;
+            continue;
         }
         // Busy: over 32 MiB mapped, unmapped or protected in the last half second. At most 10
         // waits (5 s), then the pass runs anyway.
@@ -73,7 +112,7 @@ void DeviceMemory::TrimZeroPages(std::stop_token stop) {
         const auto start = std::chrono::steady_clock::now();
         std::pair<size_t, size_t> result;
         try {
-            result = buffer.TrimZeroPages();
+            result = buffer.TrimZeroPages(stop);
         } catch (const std::bad_alloc&) {
             // A pass needs 32 MiB and more of scratch. When Windows runs out of commit, the
             // exception leaving this thread ended the emulator (#1346); the pass is only a saving.
@@ -97,8 +136,9 @@ void DeviceMemory::TrimZeroPages(std::stop_token stop) {
         interval = 5s;
         LOG_INFO(HW_Memory,
                  "Trimmed {} MiB of all-zero guest pages out of {} MiB resident in {} ms; the kernel "
-                 "zero-filled {} MiB so far",
-                 trimmed >> 20, resident >> 20, ms, Common::HostMemory::ZeroFilledBytes() >> 20);
+                 "zero-filled {} MiB so far; {} MiB of guest memory committed",
+                 trimmed >> 20, resident >> 20, ms, Common::HostMemory::ZeroFilledBytes() >> 20,
+                 buffer.CommittedBytes() >> 20);
     }
 }
 #endif

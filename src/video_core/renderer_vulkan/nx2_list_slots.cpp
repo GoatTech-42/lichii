@@ -36,7 +36,7 @@ void Nx2ListSlots::Snapshot(VkBuffer src, u64 src_offset, u32 count, u32 slot) {
     if (count == Tegra::Nx2ListIndirect::SlotWords) {
         // The grid as DispatchNativeCompute takes it: height and depth are 16 bits. The upper
         // halves of their words in the slot stay 0 from the fill (Prepare).
-        copies.push_back(VkBufferCopy{src_offset, base + DispatchOffset, 4});
+        copies.push_back(VkBufferCopy{src_offset, base + DispatchOffset, width_bytes});
         copies.push_back(VkBufferCopy{src_offset + 4, base + DispatchOffset + 4, 2});
         copies.push_back(VkBufferCopy{src_offset + 8, base + DispatchOffset + 8, 2});
     }
@@ -83,7 +83,8 @@ bool Nx2ListSlots::NoteOwed(DAddr device_addr, u32 value, u32 guest_word) {
                             VkDeviceSize{slot} * SlotWordBytes + VkDeviceSize{word} * 4, 4};
     RecordCopies(*buffer, *landing, std::span{&copy, 1});
     RecordHostBarrier();
-    owed.Note(device_addr, value, scheduler.CurrentTick());
+    owed.Note(device_addr, value,
+              BufferArena::Collecting() ? arena.Now() | StampBit : scheduler.CurrentTick());
     return true;
 }
 
@@ -91,7 +92,7 @@ void Nx2ListSlots::TakeDone() {
     taken.clear();
     owed.TakeDone(
         [this](u64 tick) {
-            return scheduler.IsFree(tick);
+            return (tick & StampBit) != 0 ? arena.IsFree(tick & ~StampBit) : scheduler.IsFree(tick);
         },
         taken);
 }
@@ -99,7 +100,16 @@ void Nx2ListSlots::TakeDone() {
 void Nx2ListSlots::WaitForTaken() {
     u64 tick = 0;
     for (const auto& word : taken) {
-        tick = (std::max)(tick, word.tick);
+        u64 word_tick = word.tick;
+        if ((word_tick & StampBit) != 0) {
+            // Lent, every op the back posted before ran: its stamps are mapped.
+            const std::optional<u64> mapped = arena.TickOf(word_tick & ~StampBit);
+            if (!mapped) {
+                VideoCommon::GpuSplit::Get().NoteOwedStampUnmapped();
+            }
+            word_tick = mapped.value_or(scheduler.CurrentTick());
+        }
+        tick = (std::max)(tick, word_tick);
     }
     scheduler.Wait(tick);
 }
@@ -152,6 +162,11 @@ void Nx2ListSlots::NoteInlineQmdGrid(DAddr device_addr, u32 x, u32 y, u32 z) {
 }
 
 void Nx2ListSlots::Read(std::span<const u32> slots, std::span<u32> words) {
+    if (VideoCommon::GpuSplit::LendsToRender()) {
+        // GPURender owns the scheduler, and its flush hook may use it while the back waits here.
+        VideoCommon::GpuSplit::Get().LendRender([&] { Read(slots, words); });
+        return;
+    }
     std::ranges::fill(words, 0U);
     if (!buffer) {
         return;
@@ -234,6 +249,13 @@ void Nx2ListSlots::Prepare() {
 }
 
 void Nx2ListSlots::RecordCopies(VkBuffer src, VkBuffer dst, std::span<const VkBufferCopy> regions) {
+    Scheduler::CountCopy();
+    if (BufferArena::Collecting()) {
+        // The same barriers around the copy (BufferArena::Exec).
+        arena.OutsideRenderPass();
+        arena.Copy(src, dst, regions, BufferArena::CopyMode::Plain, true);
+        return;
+    }
     static constexpr VkMemoryBarrier READ_BARRIER{
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .pNext = nullptr,
@@ -258,6 +280,10 @@ void Nx2ListSlots::RecordCopies(VkBuffer src, VkBuffer dst, std::span<const VkBu
 }
 
 void Nx2ListSlots::RecordHostBarrier() {
+    if (BufferArena::Collecting()) {
+        arena.CopyBarrier(BufferArena::Barrier::HostRead);
+        return;
+    }
     scheduler.Record([](vk::CommandBuffer cmdbuf) {
         // A fence makes device writes available, not visible to the host.
         static constexpr VkMemoryBarrier HOST_BARRIER{
@@ -272,6 +298,10 @@ void Nx2ListSlots::RecordHostBarrier() {
 }
 
 void Nx2ListSlots::CheckSnapshot(u32 slot, std::span<const u32> words) {
+    if (VideoCommon::GpuSplit::LendsToRender()) {
+        VideoCommon::GpuSplit::Get().LendRender([&] { CheckSnapshot(slot, words); });
+        return;
+    }
     if (slot >= SlotCount || words.empty() || words.size() > Tegra::Nx2ListIndirect::SlotWords ||
         !buffer) {
         return;
@@ -292,11 +322,12 @@ void Nx2ListSlots::CheckDispatch(u32 slot) {
     }
     const auto& words = check_words[slot];
     // The grid DispatchNativeCompute dispatches from the words (the width as the slot has it).
-    const std::array<u32, 3> grid{words[0], words[1] & 0xffff, words[2] & 0xffff};
+    const u32 width = width_bytes == 2 ? words[0] & 0xffff : words[0];
+    const std::array<u32, 3> grid{width, words[1] & 0xffff, words[2] & 0xffff};
     if (!(grid[0] && grid[1] && grid[2])) {
         Stats::Count(Stats::Get().empty_grids);
     }
-    if (grid[0] >> 31) {
+    if (words[0] >> (width_bytes == 2 ? 16 : 31)) {
         Stats::Count(Stats::Get().wide_grids);
     }
     CheckRecord(Stats::Check::Dispatch, slot, *buffer,

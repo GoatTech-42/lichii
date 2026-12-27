@@ -179,7 +179,8 @@ u64 XCI::GetProgramTitleID() const {
 }
 
 std::vector<u64> XCI::GetProgramTitleIDs() const {
-    return secure_partition->GetProgramTitleIDs();
+    return secure_partition != nullptr ? secure_partition->GetApplicationProgramTitleIDs()
+                                       : std::vector<u64>{};
 }
 
 u32 XCI::GetSystemUpdateVersion() {
@@ -232,11 +233,21 @@ VirtualFile XCI::GetProgramNCAFile() const {
     return program->GetBaseFile();
 }
 
+VirtualDir XCI::GetProgramExeFS() const {
+    if (GetStatus() != Loader::ResultStatus::Success || program == nullptr) {
+        return nullptr;
+    }
+    return program->GetExeFS();
+}
+
 const std::vector<std::shared_ptr<NCA>>& XCI::GetNCAs() const {
     return ncas;
 }
 
 std::shared_ptr<NCA> XCI::GetNCAByType(NCAContentType type) const {
+    if (secure_partition == nullptr) {
+        return nullptr;
+    }
     const auto program_id = secure_partition->GetProgramTitleID();
     const auto iter =
         std::find_if(ncas.begin(), ncas.end(), [type, program_id](const std::shared_ptr<NCA>& nca) {

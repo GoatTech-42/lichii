@@ -19,6 +19,7 @@
 #include "video_core/nx2_list_indirect.h"
 #include "video_core/nx2_list_indirect_stats.h"
 #include "video_core/nx2_owed_words.h"
+#include "video_core/renderer_vulkan/vk_buffer_arena.h"
 #include "video_core/vulkan_common/vulkan_wrapper.h"
 
 namespace Vulkan {
@@ -29,10 +30,11 @@ class Scheduler;
 /// The split GPU thread's back's slots for GPU-written command list words the host GPU takes
 /// over (Nx2ListIndirect). A slot is SlotBytes of device-local memory: the list's words as the
 /// back found them at the list's place (the snapshot, raw), and at DispatchOffset the same three
-/// as DispatchNativeCompute takes a grid: width, height & 0xffff, depth & 0xffff (a
-/// VkDispatchIndirectCommand). Holds keep a slot from being used again: the front's while its
-/// macros' words hold the slot's placeholders, the back's while a QMD's grid or a word compute
-/// dispatches bind as constant buffer data holds them.
+/// as DispatchNativeCompute takes a grid: width (its low 16 bits on a device with a lower limit,
+/// DispatchWidthBytes), height & 0xffff, depth & 0xffff (a VkDispatchIndirectCommand). Holds keep
+/// a slot from being used again: the front's while its macros' words hold the slot's placeholders,
+/// the back's while a QMD's grid or a word compute dispatches bind as constant buffer data holds
+/// them.
 ///
 /// The words the front's inline uploads put placeholders in are owed words: while one holds its
 /// placeholder in guest memory, a host GPU read of it from the buffer cache or a uniform stream
@@ -40,14 +42,24 @@ class Scheduler;
 /// slot word lands in guest memory once the host GPU ran the work before the upload (LandDone),
 /// or at once for a reader that flushes or a guest CPU read (LandRange). No page is marked
 /// GPU-modified for them, so uniform binds of their pages keep streaming guest memory.
+///
+/// Inside a BufferArena::Collect (EDEN_NX2_RENDER_LIST_WORDS_E) the copies go to the back's
+/// arena, and an owed word waits for the arena stamp GPURender maps them to instead of a tick.
 class Nx2ListSlots {
   public:
     static constexpr u32 SlotCount = Tegra::Nx2ListIndirect::SlotCount;
     static constexpr u32 SlotBytes = 32;
     static constexpr u32 DispatchOffset = 16;
 
-    explicit Nx2ListSlots(MemoryAllocator& memory_allocator_, Scheduler& scheduler_)
-        : memory_allocator{memory_allocator_}, scheduler{scheduler_} {}
+    explicit Nx2ListSlots(MemoryAllocator& memory_allocator_, Scheduler& scheduler_,
+                          BufferArena& arena_, u32 width_bytes_)
+        : memory_allocator{memory_allocator_}, scheduler{scheduler_}, arena{arena_},
+          width_bytes{width_bytes_} {}
+
+    /// Whether the slots' buffers exist: their first fill records on the scheduler.
+    [[nodiscard]] bool Ready() const {
+        return buffer && landing;
+    }
 
     /// Any thread (the front's): a slot nobody holds, held for the caller.
     [[nodiscard]] std::optional<u32> Acquire() {
@@ -103,10 +115,11 @@ class Nx2ListSlots {
     /// `offset`, filled already: records copies of the slot words owed there over it. `read`
     /// gives the word guest memory holds at a device address: a word that no longer holds its
     /// placeholder is no longer owed. Whether it copied any.
-    template <typename Read>
+    /// record(src, dst, copies) records the copies: RecordCopies, or the back's packet.
+    template <typename Read, typename Record>
     bool Patch(DAddr device_addr, u32 size, VkBuffer dst, u64 offset, Read&& read,
-               Tegra::Nx2ListIndirect::OwedReader reader) {
-        if (dst == VK_NULL_HANDLE || size == 0 || owed.Empty()) {
+               Tegra::Nx2ListIndirect::OwedReader reader, Record&& record) {
+        if (dst == VK_NULL_HANDLE || size == 0 || !owed.OverlapsOnBack(device_addr, size)) {
             return false;
         }
         copies.clear();
@@ -147,7 +160,7 @@ class Nx2ListSlots {
             Tegra::Nx2ListIndirect::Stats::Count(
                 Tegra::Nx2ListIndirect::Stats::Get().patched_binds);
         }
-        RecordCopies(*buffer, dst, copies);
+        record(*buffer, dst, std::span<const VkBufferCopy>{copies});
         if (Tegra::Nx2ListIndirect::Stats::g_check) {
             CheckPatch(dst);
         }
@@ -205,8 +218,12 @@ class Nx2ListSlots {
     /// EDEN_NX2_LIST_INDIRECT_CHECK: compares the arguments of the dispatch just recorded.
     void CheckDispatch(u32 slot);
 
-  private:
+    void RecordCopies(VkBuffer src, VkBuffer dst, std::span<const VkBufferCopy> regions);
+
+private:
     static constexpr u32 NoEntry = ~0U;
+    /// In an owed word's tick: an arena stamp.
+    static constexpr u64 StampBit = u64{1} << 63;
     static constexpr u32 SlotWordBytes = Tegra::Nx2ListIndirect::SlotWords * sizeof(u32);
     static constexpr u32 ReadbackSlots = 256;
 
@@ -216,7 +233,6 @@ class Nx2ListSlots {
     /// Records `regions` from `src` to `dst` outside a render pass, between barriers as
     /// BufferCacheRuntime::CopyBuffer puts them: after every write and read before (a slot a copy
     /// writes may be read by an earlier dispatch or copy), before every read and write after.
-    void RecordCopies(VkBuffer src, VkBuffer dst, std::span<const VkBufferCopy> regions);
 
     /// Records a barrier that makes transfer writes visible to the host, after a fence wait.
     void RecordHostBarrier();
@@ -284,6 +300,8 @@ class Nx2ListSlots {
 
     MemoryAllocator& memory_allocator;
     Scheduler& scheduler;
+    BufferArena& arena;
+    const u32 width_bytes; ///< Of the width word at DispatchOffset (DispatchWidthBytes)
     vk::Buffer buffer;
     vk::Buffer readback; ///< Read's, host-visible
     vk::Buffer landing;  ///< The owed slot words, host-visible: SlotWordBytes a slot
