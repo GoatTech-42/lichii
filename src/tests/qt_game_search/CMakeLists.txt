@@ -10,6 +10,9 @@ endif()
 
 set(CMAKE_AUTOMOC ON)
 find_package(Qt6 REQUIRED COMPONENTS Widgets Test)
+if(NOT TARGET fmt::fmt)
+    find_package(fmt REQUIRED)
+endif()
 
 add_executable(game_search_tests
     game_search.cpp
@@ -17,7 +20,7 @@ add_executable(game_search_tests
 target_compile_features(game_search_tests PRIVATE cxx_std_20)
 target_compile_definitions(game_search_tests PRIVATE QT_NO_CAST_FROM_ASCII QT_NO_CAST_TO_ASCII)
 target_include_directories(game_search_tests PRIVATE ../..)
-target_link_libraries(game_search_tests PRIVATE Qt6::Widgets Qt6::Test)
+target_link_libraries(game_search_tests PRIVATE Qt6::Widgets Qt6::Test fmt::fmt)
 
 add_test(NAME game_search COMMAND game_search_tests)
 set_tests_properties(game_search PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")

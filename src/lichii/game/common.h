@@ -56,12 +56,10 @@ inline bool FilterMatches(const QString& filter, const QStandardItem* item) {
     };
 
     const auto norm_filter = sluggify(filter);
-    // The name slug drops digits, but program ids are made of them: keep a hex-only copy of the
-    // query for the id, or an id search can never match. Without the empty checks a digits-only
-    // query slugs to "" and ContainsAllWords votes every game in.
-    const auto id_filter = filter.normalized(QString::NormalizationForm_D)
-                               .toLower()
-                               .remove(QRegularExpression(QStringLiteral("[^0-9a-f]")));
+    // The name slug drops digits, but program ids are made of them: compare the id with the raw
+    // query, and only when all of it is hexadecimal, so a name like "mario" never matches ids.
+    const auto id_filter = filter.trimmed().toLower();
+    static const QRegularExpression hex_only(QStringLiteral("\\A[0-9a-f]+\\z"));
     const auto program_id = item->data(GameListItemPath::ProgramIdRole).toULongLong();
     const QString file_path = sluggify(item->data(GameListItemPath::FullPathRole).toString());
     const QString file_title = sluggify(item->data(GameListItemPath::TitleRole).toString());
@@ -72,7 +70,8 @@ inline bool FilterMatches(const QString& filter, const QStandardItem* item) {
                               (ContainsAllWords(file_name, norm_filter) ||
                                ContainsAllWords(file_title, norm_filter));
     const bool id_matches =
-        program_id != 0 && !id_filter.isEmpty() && file_program_id.contains(id_filter);
+        program_id != 0 && hex_only.match(id_filter).hasMatch() &&
+                            file_program_id.contains(id_filter);
     return name_matches || id_matches;
 }
 

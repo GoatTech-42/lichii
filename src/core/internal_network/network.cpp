@@ -37,7 +37,6 @@
 #include "common/assert.h"
 #include "common/common_types.h"
 #include "common/logging.h"
-#include "common/settings.h"
 #include "common/string_util.h"
 #include "core/internal_network/local_redirect.h"
 #include "core/internal_network/network.h"
@@ -888,10 +887,13 @@ std::variant<std::vector<AddrInfo>, GetAddrInfoError> GetAddressInfo(
     std::vector<AddrInfo> ret;
     for (auto* current = addrinfo; current; current = current->ai_next) {
         // We should only get results of the family the hints asked for.
-        ASSERT_OR_EXECUTE(current->ai_family == hints.ai_family &&
+        const bool expected = current->ai_family == hints.ai_family &&
                               current->ai_addrlen ==
-                                  (ipv6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in)),
-                          continue;);
+                                  (ipv6 ? sizeof(sockaddr_in6) : sizeof(sockaddr_in));
+        ASSERT(expected);
+        if (!expected) {
+            continue;
+        }
 
         AddrInfo& out = ret.emplace_back();
         out.family = TranslateDomainFromNative(current->ai_family);
@@ -1415,7 +1417,7 @@ std::pair<s32, Errno> Socket::Send(std::span<const u8> message, int flags) {
     TrackDatagram(nullptr, true);
 
     int native_flags = 0;
-#ifdef __unix__
+#ifdef MSG_NOSIGNAL
     native_flags |= MSG_NOSIGNAL; // do not send us SIGPIPE
 #endif
     return Transfer(flags, [&](int host_flags) -> std::pair<s32, Errno> {
@@ -1446,11 +1448,16 @@ std::pair<s32, Errno> Socket::SendTo(u32 flags, std::span<const u8> message,
         to = host_addr_in.Get();
     }
     const int to_len = static_cast<int>(host_addr_in.len);
+    int native_flags = 0;
+#ifdef MSG_NOSIGNAL
+    native_flags |= MSG_NOSIGNAL; // as in Send
+#endif
     TrackDatagram(addr, true);
 
     return Transfer(static_cast<int>(flags), [&](int host_flags) -> std::pair<s32, Errno> {
-        const auto result = sendto(fd, reinterpret_cast<const char*>(message.data()),
-                                   static_cast<int>(message.size()), host_flags, to, to_len);
+        const auto result =
+            sendto(fd, reinterpret_cast<const char*>(message.data()),
+                   static_cast<int>(message.size()), native_flags | host_flags, to, to_len);
         if (result != SOCKET_ERROR) {
             return {static_cast<s32>(result), Errno::SUCCESS};
         }
