@@ -4,8 +4,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <atomic>
+#include <chrono>
 #include <mutex>
 #include <span>
+#include <thread>
 #include <vector>
 
 #include <SDL3/SDL.h>
@@ -15,8 +17,10 @@
 #include "audio_core/sink/sdl3_sink.h"
 #include "audio_core/sink/sink_stream.h"
 #include "common/logging.h"
+#include "common/polyfill_thread.h"
 #include "common/scope_exit.h"
 #include "common/sdl_audio_mutex.h"
+#include "common/thread.h"
 #include "core/core.h"
 
 namespace AudioCore::Sink {
@@ -140,6 +144,7 @@ public:
             LOG_CRITICAL(Audio_Sink, "Error opening SDL audio device: {}", SDL_GetError());
         }
 
+        ready = stream != nullptr;
         SDL_AddEventWatch(&SDLSinkStream::DeviceEventWatch, this);
 
         if (stream == nullptr) {
@@ -171,14 +176,18 @@ public:
      */
     void Finalize() override {
         std::scoped_lock lock{stream_mutex};
-        if (stream == nullptr) {
+        if (stream == nullptr && !drain.joinable()) {
             return;
         }
 
         StopLocked();
-        SDL_ClearAudioStream(stream);
-        SDL_DestroyAudioStream(stream);
-        stream = nullptr;
+        ready = false;
+        drain = {};
+        if (stream != nullptr) {
+            SDL_ClearAudioStream(stream);
+            SDL_DestroyAudioStream(stream);
+            stream = nullptr;
+        }
     }
 
     /**
@@ -189,7 +198,14 @@ public:
      */
     void Start(bool resume = false) override {
         std::scoped_lock lock{stream_mutex};
-        if (stream == nullptr || failed || !paused) {
+        if (failed || !paused) {
+            return;
+        }
+        if (stream == nullptr) {
+            // Without a device the drain thread plays the queue while the stream is started.
+            if (drain.joinable()) {
+                paused = false;
+            }
             return;
         }
 
@@ -202,8 +218,9 @@ public:
     }
 
     bool IsReady() const override {
-        std::scoped_lock lock{stream_mutex};
-        return stream != nullptr && !failed;
+        // No lock here: SDL's callback asks this while holding SDL's device lock, which
+        // Stop() and the other stream_mutex holders wait for.
+        return ready && !failed;
     }
 
     /**
@@ -337,6 +354,9 @@ private:
         std::scoped_lock lock{stream_mutex};
         const bool was_paused = paused.load(std::memory_order_relaxed);
 
+        // Only one consumer at a time: end the drain before a device callback can run.
+        drain = {};
+
         if (stream != nullptr) {
             SDL_ClearAudioStream(stream);
             SDL_DestroyAudioStream(stream);
@@ -356,6 +376,7 @@ private:
         if (new_stream == nullptr) {
             open_failed = true;
             LOG_CRITICAL(Audio_Sink, "Error reopening SDL audio device: {}", SDL_GetError());
+            StartDrain();
             return;
         }
 
@@ -363,24 +384,57 @@ private:
         on_fallback = !configured_device_name.empty() && device == default_device;
         open_failed = false;
         stream = new_stream;
+        ready = true;
 
         LOG_INFO(Service_Audio, "Reopened SDL stream on device {}",
                  static_cast<u32>(device));
 
         if (!was_paused && !SDL_ResumeAudioStreamDevice(stream)) {
-            failed = true;
             LOG_CRITICAL(Audio_Sink, "Error resuming reopened SDL audio stream: {}",
                          SDL_GetError());
+            SDL_DestroyAudioStream(stream);
+            stream = nullptr;
+            open_failed = true;
+            StartDrain();
         }
+    }
+
+    /**
+     * A reopen failed, so no callback will take the queued audio. Play it into a buffer in real
+     * time and discard it, or the game waits for sound that nobody plays. Call with stream_mutex
+     * held.
+     */
+    void StartDrain() {
+        if (type == StreamType::In) {
+            ready = false;
+            return;
+        }
+        ready = true;
+        drain = std::jthread([this](std::stop_token stop_token) {
+            Common::SetCurrentThreadName("SDLSinkDrain");
+            constexpr std::chrono::microseconds period{TargetSampleCount * 1'000'000ULL /
+                                                       TargetSampleRate};
+            std::vector<s16> discarded(TargetSampleCount * GetDeviceChannels());
+            auto next = std::chrono::steady_clock::now();
+            while (!stop_token.stop_requested()) {
+                next += period;
+                std::this_thread::sleep_until(next);
+                if (!paused) {
+                    ProcessAudioOutAndRender(discarded, TargetSampleCount);
+                }
+                // Make up for late wake-ups, but not for a long host stall.
+                next = (std::max)(next, std::chrono::steady_clock::now() - 20 * period);
+            }
+        });
     }
 
     /// Stop with stream_mutex already held.
     void StopLocked() {
-        if (stream == nullptr || paused) {
+        if (paused || (stream == nullptr && !drain.joinable())) {
             return;
         }
         SignalPause();
-        if (!SDL_PauseAudioStreamDevice(stream)) {
+        if (stream != nullptr && !SDL_PauseAudioStreamDevice(stream)) {
             failed = true;
             LOG_CRITICAL(Audio_Sink, "Error stopping SDL audio stream: {}", SDL_GetError());
         }
@@ -391,6 +445,8 @@ private:
     mutable std::mutex stream_mutex;
     /// SDL stream attached to an opened input/output device
     SDL_AudioStream* stream{};
+    /// A stream or the drain is taking the queue; read without the mutex by IsReady
+    std::atomic<bool> ready{};
     /// Spec the stream was opened with, kept for a reopen
     SDL_AudioSpec spec{};
     /// Device name from settings; empty means the default device
@@ -403,6 +459,8 @@ private:
     std::atomic<bool> on_fallback{};
     /// Set by the event watch, consumed by AppendBuffer
     std::atomic<bool> reopen_requested{};
+    /// Takes the queue while there is no device; last, so it is joined first
+    std::jthread drain;
 };
 
 /// Configure the selected device name for both playback and capture streams.
