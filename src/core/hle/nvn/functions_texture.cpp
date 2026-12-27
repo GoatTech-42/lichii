@@ -1802,6 +1802,11 @@ void TexelAccess(Call& c, bool write, u64 texture, u64 view_va, u64 region_va, u
         bad("level or layer out of range");
         return;
     }
+    // Multisample storage is expanded per sample, which the copies below don't account for.
+    if (desc->samples > 1) {
+        bad("multisample textures have no texel access");
+        return;
+    }
     const u32 cols = Blk(level_width, block.width);
     const u32 level_rows = Blk(level_height, block.height);
     const u32 region_cols = Blk(static_cast<u32>(region.width), block.width);

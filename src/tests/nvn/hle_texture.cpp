@@ -787,6 +787,19 @@ TEST_CASE("nvn hle texture: texel access tells the replay which guest bytes it w
     }
 }
 
+TEST_CASE("nvn hle texture: WriteTexels leaves a multisample texture alone", "[nvn]") {
+    Rig rig;
+    MakePool(rig);
+    const TexSpec spec{.samples = 4, .width = 32, .height = 32, .levels = 1};
+    REQUIRE(MakeTexture(rig, TEXTURE, BUILDER, spec, 0x2000) == 1);
+    rig.memory.Put(REGION, std::array<s32, 6>{20, 10, 0, 8, 4, 1});
+    const std::vector<u8> patch(8 * 4 * 4, 0xEE);
+    REQUIRE(rig.memory.Write(DATA, patch.data(), patch.size()));
+    rig.sink.host_writes.clear();
+    rig.Call("nvnTextureWriteTexels", {I(TEXTURE), I(0), I(REGION), I(DATA)});
+    CHECK(rig.sink.host_writes.empty());
+}
+
 TEST_CASE("nvn hle texture: windowed subrect copies of 3, 6 and 12 byte texels", "[nvn]") {
     constexpr u32 WIDTH = 32;
     constexpr u32 HEIGHT = 16;
