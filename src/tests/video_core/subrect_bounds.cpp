@@ -66,8 +66,8 @@ TEST_CASE("Subrect copies skip rectangles that leave the surface", "[video_core]
                              size_t linear_size, const Surface& surface) {
         std::vector<u8> linear(linear_size, 1);
         std::vector<u8> swizzled(swizzled_size, Sentinel);
-        SwizzleSubrect(swizzled, linear, surface.bpp, surface.width, surface.height,
-                       surface.depth, x, y, w, lines, surface.block_height, surface.block_depth,
+        SwizzleSubrect(swizzled, linear, surface.bpp, surface.width, surface.height, surface.depth,
+                       x, y, w, lines, surface.block_height, surface.block_depth,
                        surface.width * surface.bpp);
         return Untouched(swizzled);
     };
@@ -94,8 +94,8 @@ TEST_CASE("Subrect copies skip rectangles that leave the surface", "[video_core]
         std::vector<u8> linear(s.LinearSize(), Sentinel);
         UnswizzleSubrect(linear, swizzled, s.bpp, s.width, s.height, s.depth, 0, s.height + 8, 16,
                          8, s.block_height, s.block_depth, pitch);
-        UnswizzleSubrect(linear, swizzled, s.bpp, s.width, s.height, s.depth, s.width - 4, 0, 64,
-                         8, s.block_height, s.block_depth, pitch);
+        UnswizzleSubrect(linear, swizzled, s.bpp, s.width, s.height, s.depth, s.width - 4, 0, 64, 8,
+                         s.block_height, s.block_depth, pitch);
         std::vector<u8> small(pitch, Sentinel);
         UnswizzleSubrect(small, swizzled, s.bpp, s.width, s.height, s.depth, 0, 0, 64, 8,
                          s.block_height, s.block_depth, pitch);

@@ -290,7 +290,6 @@ void Swizzle(std::span<u8> output, std::span<const u8> input, u32 bytes_per_pixe
     }
 }
 
-
 /// The subrect copies take every extent from guest registers. Check the rectangle lies inside the
 /// surface and that both buffers cover what SwizzleSubrectImpl will touch, so a bad extent
 /// cannot write or read outside them.
