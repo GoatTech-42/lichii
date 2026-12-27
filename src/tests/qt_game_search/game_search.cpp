@@ -34,6 +34,8 @@ private slots:
         QVERIFY(!Lichii::FilterMatches(QStringLiteral("0123"), &game));
         QVERIFY(!Lichii::FilterMatches(QStringLiteral("9999"), &game));
         QVERIFY(!Lichii::FilterMatches(QStringLiteral("zelda"), &game));
+        // A name with a hex letter in it is not an id search.
+        QVERIFY(!Lichii::FilterMatches(QStringLiteral("mario"), &game));
     }
 
     // Items without a program id format as sixteen zeroes; a query of zeroes is a real id
