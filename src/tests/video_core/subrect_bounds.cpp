@@ -120,13 +120,12 @@ TEST_CASE("Subrect copies from a later slice need only the rows they copy", "[vi
     CHECK(back == linear);
 }
 
-TEST_CASE("Subrect copies accept a buffer that ends at the last GOB they touch",
-          "[video_core]") {
+TEST_CASE("Subrect copies accept a buffer that ends at the last GOB they touch", "[video_core]") {
     const Surface s;
     const u32 pitch = 16 * s.bpp;
     std::vector<u8> linear(size_t{pitch} * 8, 1);
     std::vector<u8> swizzled(512, Sentinel);
-    SwizzleSubrect(swizzled, linear, s.bpp, s.width, s.height, s.depth, 0, 0, 16, 8,
-                   s.block_height, s.block_depth, pitch);
+    SwizzleSubrect(swizzled, linear, s.bpp, s.width, s.height, s.depth, 0, 0, 16, 8, s.block_height,
+                   s.block_depth, pitch);
     CHECK_FALSE(Untouched(swizzled));
 }

@@ -318,8 +318,7 @@ bool SubrectInBounds(std::size_t swizzled_size, std::size_t linear_size, u32 byt
     const u64 block_size = gobs_in_x << x_shift;
     const u64 slice_size =
         Common::DivCeilLog2(u64{height}, u64{block_height + GOB_SIZE_Y_SHIFT}) * block_size;
-    const u64 last_gob_x =
-        ((u64{origin_x} + extent_x) * bytes_per_pixel - 1) >> GOB_SIZE_X_SHIFT;
+    const u64 last_gob_x = ((u64{origin_x} + extent_x) * bytes_per_pixel - 1) >> GOB_SIZE_X_SHIFT;
     const auto slice_end = [&](u64 slice, u64 lines_in_slice) {
         const u64 z = origin_z + slice;
         const u64 block_y = (origin_y + lines_in_slice - 1) >> GOB_SIZE_Y_SHIFT;
