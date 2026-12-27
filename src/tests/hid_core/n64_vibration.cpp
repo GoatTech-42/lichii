@@ -46,6 +46,11 @@ TEST_CASE("N64 vibration device forwards the requested state", "[hid][vibration]
     REQUIRE(device.Mount(abstracted_pad, &vibration_handler).IsSuccess());
     REQUIRE(device.Activate().IsSuccess());
 
+    // With the system vibration volume at 0 nothing reaches the controller.
+    REQUIRE(device.SendValueInBool(true).IsSuccess());
+    CHECK(controller->GetActualVibrationValue(DeviceIndex::Left).high_amplitude == 0.0f);
+    REQUIRE(vibration_handler.BeginPermitVibrationSession(1).IsSuccess());
+
     CHECK(controller->GetActualVibrationValue(DeviceIndex::Left).high_amplitude == 0.0f);
 
     // A guest vibration request must reach the controller.
