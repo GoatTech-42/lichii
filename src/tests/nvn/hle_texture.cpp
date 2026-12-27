@@ -800,6 +800,36 @@ TEST_CASE("nvn hle texture: WriteTexels leaves a multisample texture alone", "[n
     CHECK(rig.sink.host_writes.empty());
 }
 
+TEST_CASE("nvn hle texture: WriteTexels uses the padded row of a sparse level", "[nvn]") {
+    Rig rig;
+    MakePool(rig);
+    constexpr u32 WIDTH = 160;
+    constexpr u32 HEIGHT = 128;
+    const TexSpec spec{.flags = FLAG_SPARSE, .width = WIDTH, .height = HEIGHT, .levels = 1};
+    REQUIRE(MakeTexture(rig, TEXTURE, BUILDER, spec, 0x10000) == 1);
+    const u64 storage = Rig::STORAGE + 0x10000;
+    const auto layout_desc = LayoutOf(spec);
+    const u32 padded = Vulkan::Nvn::TextureLevelGobs(layout_desc, 0) * 64 / 4;
+    REQUIRE(padded > WIDTH);
+    u32 tile_h = 0;
+    u32 tile_d = 0;
+    Vulkan::Nvn::TextureLevelTiles(layout_desc, 0, tile_h, tile_d);
+
+    rig.memory.Put(REGION, std::array<s32, 6>{20, 10, 0, 8, 4, 1});
+    const std::vector<u8> patch(8 * 4 * 4, 0xEE);
+    REQUIRE(rig.memory.Write(DATA, patch.data(), patch.size()));
+    rig.Call("nvnTextureWriteTexels", {I(TEXTURE), I(0), I(REGION), I(DATA)});
+
+    std::vector<u8> linear(size_t{padded} * HEIGHT * 4, 0);
+    for (u32 y = 10; y < 14; ++y) {
+        std::memset(linear.data() + (y * padded + 20) * 4, 0xEE, 8 * 4);
+    }
+    std::vector<u8> expected(
+        Tegra::Texture::CalculateSize(true, 4, padded, HEIGHT, 1, tile_h, tile_d), 0);
+    Tegra::Texture::SwizzleTexture(expected, linear, 4, padded, HEIGHT, 1, tile_h, tile_d, 0, true);
+    CHECK(Bytes(rig, storage, expected.size()) == expected);
+}
+
 TEST_CASE("nvn hle texture: windowed subrect copies of 3, 6 and 12 byte texels", "[nvn]") {
     constexpr u32 WIDTH = 32;
     constexpr u32 HEIGHT = 16;

@@ -1876,8 +1876,11 @@ void TexelAccess(Call& c, bool write, u64 texture, u64 view_va, u64 region_va, u
         return;
     }
 
+    // A sparse level pads its rows of GOBs to whole tiles, so they can be wider than the level.
+    const u32 stride_cols = static_cast<u32>(u64{Layout::TextureLevelGobs(layout_desc, level)} *
+                                             Tegra::Texture::GOB_SIZE_X / block.bytes);
     const u64 stride =
-        Common::AlignUpLog2(u64{cols} * block.bytes, Tegra::Texture::GOB_SIZE_X_SHIFT);
+        Common::AlignUpLog2(u64{stride_cols} * block.bytes, Tegra::Texture::GOB_SIZE_X_SHIFT);
     const u64 gobs_in_x = stride >> Tegra::Texture::GOB_SIZE_X_SHIFT;
     const u32 x_shift = Tegra::Texture::GOB_SIZE_SHIFT + tile_h + tile_d;
     const u64 block_size = gobs_in_x << x_shift;
@@ -1941,7 +1944,7 @@ void TexelAccess(Call& c, bool write, u64 texture, u64 view_va, u64 region_va, u
                 }
             }
             Tegra::Texture::SwizzleSubrect(
-                tiled_span, linear_bytes, block.bytes, cols, level_rows, 1,
+                tiled_span, linear_bytes, block.bytes, stride_cols, level_rows, 1,
                 static_cast<u32>(first_column_blocks), static_cast<u32>(first_row), region_cols,
                 static_cast<u32>(rows), tile_h, tile_d, static_cast<u32>(row_bytes), native_tiling,
                 0, base_offset);
@@ -1954,7 +1957,7 @@ void TexelAccess(Call& c, bool write, u64 texture, u64 view_va, u64 region_va, u
             continue;
         }
         Tegra::Texture::UnswizzleSubrect(
-            linear_bytes, tiled_span, block.bytes, cols, level_rows, 1,
+            linear_bytes, tiled_span, block.bytes, stride_cols, level_rows, 1,
             static_cast<u32>(first_column_blocks), static_cast<u32>(first_row), region_cols,
             static_cast<u32>(rows), tile_h, tile_d, static_cast<u32>(row_bytes), native_tiling, 0,
             base_offset);
