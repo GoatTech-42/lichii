@@ -63,9 +63,8 @@ TEST_CASE("Audio renderer splitter update stops at the last record", "[audio_cor
     auto context{MakeContext(allocator)};
 
     // Three splitters announced (more than the context holds), one record present.
-    std::vector<u8> blob(sizeof(InParameterHeader) + sizeof(SplitterInfo::InParameter) +
-                             3 * sizeof(s32),
-                         0);
+    std::vector<u8> blob(
+        sizeof(InParameterHeader) + sizeof(SplitterInfo::InParameter) + 3 * sizeof(s32), 0);
     auto* header = reinterpret_cast<InParameterHeader*>(blob.data());
     header->magic = AudioCore::GetSplitterInParamHeaderMagic();
     header->info_count = 3;

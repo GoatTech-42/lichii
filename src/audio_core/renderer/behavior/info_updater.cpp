@@ -66,9 +66,9 @@ Result InfoUpdater::UpdateVoices(VoiceContext& voice_context,
     const PoolMapper pool_mapper(process_handle, memory_pools, memory_pool_count,
                                  behaviour.IsMemoryForceMappingEnabled());
     const auto voice_count{voice_context.GetCount()};
-    const u32 voice_in_stride =
-        behaviour.IsVoiceInParameterV2Supported() ? 0x188u
-                                                  : static_cast<u32>(sizeof(VoiceInfo::InParameter));
+    const u32 voice_in_stride = behaviour.IsVoiceInParameterV2Supported()
+                                    ? 0x188u
+                                    : static_cast<u32>(sizeof(VoiceInfo::InParameter));
     if (!Fits(u64{voice_count} * voice_in_stride,
               u64{voice_count} * sizeof(VoiceInfo::OutStatus))) {
         return Service::Audio::ResultInvalidUpdateInfo;
@@ -734,7 +734,8 @@ bool InfoUpdater::Fits(const u64 input_bytes, const u64 output_bytes) const {
     const u64 input_used = static_cast<u64>(input - input_origin.data());
     const u64 output_used = static_cast<u64>(output - output_origin.data());
     return input_used <= input_origin.size() && input_bytes <= input_origin.size() - input_used &&
-           output_used <= output_origin.size() && output_bytes <= output_origin.size() - output_used;
+           output_used <= output_origin.size() &&
+           output_bytes <= output_origin.size() - output_used;
 }
 
 Result InfoUpdater::CheckConsumedSize() {
