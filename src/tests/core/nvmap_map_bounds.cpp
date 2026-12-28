@@ -57,6 +57,15 @@ struct MapBufferEx {
 };
 static_assert(sizeof(MapBufferEx) == 40);
 
+struct AllocSpace {
+    u32 pages;
+    u32 page_size;
+    u32 flags;
+    u32 reserved;
+    u64 offset;
+};
+static_assert(sizeof(AllocSpace) == 24);
+
 template <typename T>
 NvResult Call(Module& module, DeviceFD fd, u32 command, T& params) {
     const std::span bytes{reinterpret_cast<u8*>(&params), sizeof(T)};
@@ -144,4 +153,26 @@ TEST_CASE("nvhost-as-gpu maps up to a handle's aligned size", "[core][nvdrv][nvm
     const auto pins = handle->pins;
     CHECK(map(0x1F000, 0x1000) == NvResult::BadValue);
     CHECK(handle->pins == pins);
+
+    // Fixed mappings, each into its own reserved big page.
+    const auto map_fixed = [&](s64 buffer_offset, u64 mapping_size) {
+        AllocSpace reserve{};
+        reserve.pages = 1;
+        reserve.page_size = 0x10000;
+        REQUIRE(Call(module, as_fd, 0x4102, reserve) == NvResult::Success);
+        MapBufferEx params{};
+        params.flags = 1; // Fixed
+        params.handle = create.handle;
+        params.buffer_offset = buffer_offset;
+        params.mapping_size = mapping_size;
+        params.offset = static_cast<s64>(reserve.offset);
+        return Call(module, as_fd, 0x4106, params);
+    };
+    CHECK(map_fixed(0x10000, 0x10000) == NvResult::Success);
+    // The same tail fits in small pages.
+    CHECK(map_fixed(0x1F000, 0x1000) == NvResult::Success);
+    // Even a small page would end past the handle here.
+    const auto fixed_pins = handle->pins;
+    CHECK(map_fixed(0x1F800, 0x800) == NvResult::BadValue);
+    CHECK(handle->pins == fixed_pins);
 }
