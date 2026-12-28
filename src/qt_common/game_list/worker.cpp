@@ -18,6 +18,7 @@
 #include <QDir>
 #include <QFileInfo>
 #include <QSet>
+#include <QtConcurrentRun>
 
 #include "common/fs/fs.h"
 #include "common/fs/fs_util.h"
@@ -108,7 +109,9 @@ std::optional<u64> LooseDumpFolderSize(const std::string& physical_name,
                                        const std::atomic_bool& stop_requested) {
     namespace fs = std::filesystem;
     std::error_code ec;
-    fs::recursive_directory_iterator it(LooseDumpContentDir(physical_name),
+    const auto root = Common::FS::NativePath(LooseDumpContentDir(physical_name),
+                                              Common::FS::PathUsage::Tree);
+    fs::recursive_directory_iterator it(root,
                                         fs::directory_options::skip_permission_denied, ec);
     u64 total = 0;
     for (; !ec && it != fs::recursive_directory_iterator{}; it.increment(ec)) {
@@ -481,6 +484,26 @@ bool VerifyStorage(const QStringList& changed_paths) {
     });
 }
 
+fs::path ScanCachePath() {
+    return Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir) / "game_list/scan.v1";
+}
+
+// Leaves out the scan cache and the temporary file QSaveFile writes it to. A library can hold them,
+// and each scan saves the cache, so listing them would make every scan look like a change.
+template <typename Stopped>
+GameListDiscovery::DirectoryEntries ReadLibraryDirectory(const fs::path& path, Stopped stopped) {
+    auto result = GameListDiscovery::ReadDirectory(path, stopped);
+    const auto cache = ScanCachePath();
+    const auto name = Scan::ToString(cache.filename());
+    std::erase_if(result.files, [&](const fs::path& file) {
+        std::error_code ec;
+        return Scan::ToString(file.filename()).startsWith(name) &&
+               fs::equivalent(Common::FS::NativePath(path),
+                              Common::FS::NativePath(cache.parent_path()), ec);
+    });
+    return result;
+}
+
 GameListDiscovery::DirectoryEntries UnpackDirectory(const Scan::Directory& cached) {
     GameListDiscovery::DirectoryEntries result{.present = cached.present};
     for (const auto& child : cached.directories) {
@@ -677,13 +700,19 @@ QList<Scan::Row> GameListWorker::ScanInstalledTitles(GameListItemType type) {
         if (stop_requested) {
             break;
         }
+        if (!IsBaseApplicationTitleID(game.title_id)) {
+            continue;
+        }
         const auto file = installed->GetEntryUnparsed(game.title_id, game.type);
         if (!file) {
             continue;
         }
         auto loader = Loader::GetLoader(system, file);
         u64 id{};
-        if (!loader || loader->ReadProgramId(id) != Loader::ResultStatus::Success) {
+        if (!loader || loader->GetFileType() == Loader::FileType::Error ||
+            loader->GetFileType() == Loader::FileType::Unknown ||
+            loader->ReadProgramId(id) != Loader::ResultStatus::Success ||
+            !IsBaseApplicationTitleID(id)) {
             continue;
         }
 
@@ -753,7 +782,8 @@ void GameListWorker::ScanManualContent(const QString& path, Scan::File& cached) 
     const auto type = loader->GetFileType();
     if (type == FileType::NCA) {
         u64 id{};
-        if (loader->ReadProgramId(id) == Loader::ResultStatus::Success) {
+        if (loader->ReadProgramId(id) == Loader::ResultStatus::Success &&
+            IsBaseApplicationTitleID(id)) {
             const auto record_type = GetCRTypeFromNCAType(NCA{file}.GetType());
             provider->AddEntry(TitleType::Application, record_type, id, file);
             capture(TitleType::Application, record_type, id, 0, {}, file);
@@ -860,13 +890,15 @@ std::optional<QList<Scan::Row>> GameListWorker::ScanFile(const QString& path) {
 
     const bool title_container = file_type == FileType::XCI || file_type == FileType::XCZ ||
                                  file_type == FileType::NSP || file_type == FileType::NSZ;
-    if ((title_container || file_type == FileType::NUP || file_type == FileType::NX) &&
+    if ((title_container || file_type == FileType::NUP || file_type == FileType::NX ||
+         file_type == FileType::NCA || file_type == FileType::NAX) &&
         !Loader::IsBootableGameContainer(file, file_type)) {
         const auto status = Loader::GetContainerProgramStatus(file, file_type);
         const auto reason = Loader::GetResultStatusString(status);
         if (!Loader::IsMissingKeyStatus(status)) {
             if (status != ResultStatus::Success && status != ResultStatus::ErrorNSPMissingProgramNCA &&
-                status != ResultStatus::ErrorMissingBKTRBaseRomFS) {
+                status != ResultStatus::ErrorMissingBKTRBaseRomFS &&
+                status != ResultStatus::ErrorNCANotProgram) {
                 LOG_WARNING(Frontend, "Not listing {}: {}", physical_name, reason);
             }
             return QList<Scan::Row>{};
@@ -885,9 +917,7 @@ std::optional<QList<Scan::Row>> GameListWorker::ScanFile(const QString& path) {
     const auto id_result = loader->ReadProgramId(program_id);
     std::vector<u64> program_ids;
     loader->ReadProgramIds(program_ids);
-    const bool can_forward = (!title_container || !program_ids.empty()) &&
-                             (file_type != FileType::NCA ||
-                              Loader::AppLoader_NCA::IdentifyType(file) == FileType::NCA);
+    const bool can_forward = !title_container || !program_ids.empty();
     const bool loose = IsExtractedNCAMain(physical_name);
     QList<Scan::Row> rows;
     const auto add_entry = [&](Loader::AppLoader& app_loader, u64 id) {
@@ -895,18 +925,29 @@ std::optional<QList<Scan::Row>> GameListWorker::ScanFile(const QString& path) {
         app_loader.ReadIcon(icon);
         std::string name = " ";
         const auto result = app_loader.ReadTitle(name);
-        if (result != ResultStatus::Success || name.empty() || name == " ") {
+        const FileSys::PatchManager patch{id, system.GetFileSystemController(),
+                                          system.GetContentProvider()};
+        if ((file_type == FileType::NCA || file_type == FileType::NAX) && id != 0 &&
+            (result != ResultStatus::Success || name.empty() || name == " " || icon.empty())) {
+            const auto [nacp, icon_file] = patch.GetControlMetadata();
+            if (nacp && (result != ResultStatus::Success || name.empty() || name == " ")) {
+                name = nacp->GetApplicationName();
+            }
+            if (icon_file && icon.empty()) {
+                icon = icon_file->ReadAllBytes();
+            }
+        }
+        if (name.empty() || name == " ") {
             if (loose) {
                 const auto loose_name = LooseExeFSName(physical_name);
                 if (!loose_name.isEmpty()) {
                     name = loose_name.toStdString();
                 }
-            } else if (file_type == FileType::NX || file_type == FileType::NUP) {
+            } else if (file_type == FileType::NX || file_type == FileType::NUP ||
+                       file_type == FileType::NCA || file_type == FileType::NAX) {
                 name = QFileInfo{path}.completeBaseName().toStdString();
             }
         }
-        const FileSys::PatchManager patch{id, system.GetFileSystemController(),
-                                          system.GetContentProvider()};
         auto* const limit = Core::Crypto::SolidDecodeLimit::Current();
         const auto refused = limit != nullptr ? limit->Refused() : 0;
         auto row = MakeRow(path, name, loose ? 0 : file->GetSize(), icon, app_loader, id, system,
@@ -1043,6 +1084,47 @@ void GameListWorker::PublishRows(const Scan::Cache& cache, bool reset) {
     });
 }
 
+QFuture<bool> GameListWorker::CheckWatchChanges(const QStringList& paths) const {
+    return QtConcurrent::run([paths, directories = watched_directories, files = watched_files,
+                              roots = loose_roots, storage = VerifyStorage(paths)] {
+        if (storage) {
+            return true;
+        }
+        const auto unchanged = [&](const QString& path) {
+            const auto file = files.constFind(path);
+            return file == files.cend() || Scan::ReadStamp(path) == file.value();
+        };
+        const auto same_entries = [&](const auto& entries, const QStringList& names) {
+            return std::ranges::equal(entries, names,
+                                      [&](const fs::path& entry, const QString& name) {
+                                          return Scan::ToString(entry) == name && unchanged(name);
+                                      });
+        };
+        for (const auto& path : paths) {
+            if (std::ranges::any_of(roots, [&](const auto& root) {
+                    return Scan::InDirectory(path, root);
+                })) {
+                return true;
+            }
+            const auto dir = directories.constFind(path);
+            if (dir == directories.cend()) {
+                if (!files.contains(path) || !unchanged(path)) {
+                    return true;
+                }
+                continue;
+            }
+            const auto listing =
+                ReadLibraryDirectory(fs::path{path.toStdU16String()}, [] { return false; });
+            if (listing.error || !listing.present || !unchanged(path) ||
+                !same_entries(listing.directories, dir->directories) ||
+                !same_entries(listing.files, dir->files)) {
+                return true;
+            }
+        }
+        return false;
+    });
+}
+
 void GameListWorker::run() {
     // Registering content needs whatever it reads, so only a stop ends its reads early.
     const Core::Crypto::SolidDecodeLimit stop_reads{stop_requested, ~u64{}};
@@ -1053,8 +1135,7 @@ void GameListWorker::run() {
             .count();
     };
     const auto stopped = [this] { return stop_requested.load(); };
-    const auto cache_path = Scan::ToString(
-        Common::FS::GetEdenPath(Common::FS::EdenPath::CacheDir) / "game_list/scan.v1");
+    const auto cache_path = Scan::ToString(ScanCachePath());
     const bool cache_enabled = UISettings::values.cache_game_list.GetValue();
     Scan::Cache current;
     current.context = ScanContext();
@@ -1144,7 +1225,7 @@ void GameListWorker::run() {
                 return UnpackDirectory(*cached);
             }
 
-            auto result = GameListDiscovery::ReadDirectory(path, stopped);
+            auto result = ReadLibraryDirectory(path, stopped);
             if (result.present) {
                 ++listed;
             }
@@ -1174,7 +1255,7 @@ void GameListWorker::run() {
         if (source.watch_paths.isEmpty() && !stopped()) {
             auto ancestor = fs::path{source.path.toStdU16String()}.parent_path();
             for (std::error_code ec; !ancestor.empty();) {
-                if (fs::is_directory(ancestor, ec)) {
+                if (fs::is_directory(Common::FS::NativePath(ancestor), ec)) {
                     source.watch_paths.append(Scan::ToString(ancestor));
                     break;
                 }
@@ -1204,6 +1285,7 @@ void GameListWorker::run() {
             const bool stat = !cached || FileAffected(changed_paths, path);
             const auto stamp = stat ? Scan::ReadStamp(path) : std::optional{cached->stamp};
             if (!stamp || stamp->size < 0) {
+                stable = false;
                 continue;
             }
             source.watch_files.append(path);
@@ -1247,6 +1329,8 @@ void GameListWorker::run() {
                         }
                         if (const auto sidecar_stamp = Scan::ReadStamp(sidecar)) {
                             sidecars.insert(sidecar, *sidecar_stamp);
+                        } else {
+                            stable = false;
                         }
                     }
                 }
@@ -1374,8 +1458,8 @@ void GameListWorker::run() {
                 if (row.can_forward && row.program_id != 0) {
                     application_paths.try_emplace(row.program_id, row.path.toStdString());
                 }
-                if (row.loose) {
-                    loose_dumps.insert(row.path);
+                if (row.loose && loose_dumps.insert(row.path).second) {
+                    loose_roots.append(Scan::ToString(LooseDumpContentDir(row.path.toStdString())));
                 }
             }
         }
@@ -1387,6 +1471,22 @@ void GameListWorker::run() {
              "manual_parsed={} cancelled={}",
              elapsed_ms(), watch_list.size(), parsed, reused, listed, manual_parsed, stopped());
     if (!stopped()) {
+        if (stable) {
+            for (const auto& source : std::as_const(current.sources)) {
+                for (const auto& path : source.watch_paths) {
+                    const auto dir = source.directories.constFind(path);
+                    if (dir != source.directories.cend() && dir->present) {
+                        watched_directories.insert(path, dir.value());
+                    }
+                }
+                for (auto file = source.files.cbegin(); file != source.files.cend(); ++file) {
+                    watched_files.insert(file.key(), file->stamp);
+                    for (auto it = file->sidecars.cbegin(); it != file->sidecars.cend(); ++it) {
+                        watched_files.insert(it.key(), it.value());
+                    }
+                }
+            }
+        }
         if (!incremental && (!snapshot_shown || !SameRows(previous, current))) {
             PublishRows(current, true);
         }

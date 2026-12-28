@@ -14,6 +14,7 @@
 #include <QSaveFile>
 #include <QStringList>
 
+#include "common/fs/host_path.h"
 #include "core/loader/loose_metadata.h"
 
 namespace GameListScanCache {
@@ -32,7 +33,7 @@ inline QString ToString(const std::filesystem::path& path) {
 
 inline std::optional<Stamp> ReadStamp(const QString& path) {
     namespace fs = std::filesystem;
-    const fs::path native{path.toStdU16String()};
+    const auto native = Common::FS::NativePath(fs::path{path.toStdU16String()});
     std::error_code ec;
     const auto status = fs::status(native, ec);
     if (ec || (!fs::is_regular_file(status) && !fs::is_directory(status))) {
@@ -259,7 +260,7 @@ struct Cache {
 
 private:
     static constexpr quint32 MAGIC = 0x4c58474c;
-    static constexpr quint32 VERSION = 5;
+    static constexpr quint32 VERSION = 6;
     static constexpr qint64 MAX_SIZE = 128 * 1024 * 1024;
 };
 
