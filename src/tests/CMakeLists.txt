@@ -104,6 +104,7 @@ add_executable(tests
     core/nx2_closed_session_mappings.cpp
     core/nx2_copyright_picture.cpp
     core/nx2_queued_release_teardown.cpp
+    core/switch2_metadata.h
     core/nx2_fence_action.cpp
     core/nx2_frame_interval.cpp
     core/ldn_lan_protocol.cpp
@@ -197,6 +198,7 @@ add_executable(tests
     video_core/storage_buffer_control_flow.cpp
     video_core/cfg_program_bound.cpp
     video_core/conditional_barrier.cpp
+    video_core/merge_leftover.cpp
     video_core/warp_shared_order.cpp
     video_core/shared_memory_bounds.cpp
     video_core/far_plane_position.cpp
@@ -487,6 +489,7 @@ add_executable(tests
     core/bsd_sockopt_ipc.cpp
     core/bsd_ipv6_ipc.cpp
     core/bsd_airplane_loopback_ipc.cpp
+    core/block_game_network.cpp
     core/bsd_nosf_nomem_ipc.cpp
     core/bsd_sockets_stop.cpp
     core/ipv6_sockets.cpp

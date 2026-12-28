@@ -24,6 +24,7 @@
 #include "common/shutdown_progress.h"
 #include "frontend_common/settings_generator.h"
 #include "render/performance_overlay.h"
+#include "render/screenshot.h"
 #ifdef HAS_RESHADE
 #include "configuration/configure_post_processing.h"
 #include "video_core/post_processing/fx_preset.h"
@@ -107,6 +108,9 @@
 #include "configuration/flyhigh_panel.h"
 #endif
 #include "configuration/configure_input.h"
+#ifdef HAS_LSFG4
+#include "configuration/lsfg4_panel.h"
+#endif
 #include "configuration/configure_network.h"
 #include "configuration/configure_per_game.h"
 #include "configuration/configure_profile_manager.h"
@@ -246,6 +250,7 @@ static void KeepOnScreen(QWidget* window) {
 #include "common/nextendo_switch2.h"
 #include "common/nx2_activity.h"
 #include "common/npln_patch_catalog.h"
+#include "core/internal_network/local_redirect.h"
 #include "common/scm_rev.h"
 #include "common/scope_exit.h"
 #include "common/string_util.h"
@@ -1391,6 +1396,11 @@ static BugReporter::Answer AutomaticReportsAnswer() {
 
 void MainWindow::InitializeWidgets() {
     render_window = new GRenderWindow(this, input_subsystem);
+    using Hint = Spotlight::FullscreenHint;
+    screenshot_notice = new Hint(RunningUnderGamescope() ? Hint::Kind::EmbeddedScreenshot
+                                                         : Hint::Kind::Screenshot,
+                                 this);
+    connect(this, &MainWindow::EmulationStopping, screenshot_notice, &QWidget::hide);
     bug_reporter = new BugReporter(
         *QtCommon::system, render_window, this, AutomaticReportsAnswer(),
         UISettings::values.update_channel.GetValue() == Settings::UpdateChannel::Nightly);
@@ -1753,6 +1763,11 @@ void MainWindow::InitializeWidgets() {
     frame_gen->addSeparator();
     QAction* flyhigh_settings = nullptr;
     for (const auto& [type, text] : ConfigurationShared::frame_gen_type_texts_map) {
+#ifndef HAS_LSFG4
+        if (type == Settings::FrameGenType::Lsfg4) {
+            continue;
+        }
+#endif
 #ifndef EGLANTINE_STREAMLINE
         if (type == Settings::FrameGenType::NvidiaDlssG) {
             continue;
@@ -1798,6 +1813,21 @@ void MainWindow::InitializeWidgets() {
         }
 #endif
     }
+
+#ifdef HAS_LSFG4
+    auto* model = frame_gen->addAction(tr("Lossless Scaling models…"), this, [this] {
+        if (!emulation_running && !PcTrial::SettingsLocked()) {
+            Lsfg4Panel::OpenDialog(this);
+        }
+    });
+    connect(frame_gen, &QMenu::aboutToShow, model, [this, model] {
+        const auto type = Settings::values.frame_gen_type.GetValue();
+        model->setVisible(
+            Settings::values.frame_gen.GetValue() &&
+            (type == Settings::FrameGenType::Lsfg || type == Settings::FrameGenType::Lsfg4));
+        model->setEnabled(!emulation_running && !PcTrial::SettingsLocked());
+    });
+#endif
 
     QMenu* effects = nullptr;
 #ifdef HAS_RESHADE
@@ -3543,6 +3573,8 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         per_game_auto_preset = per_game_config.IsAutoGraphicsPreset();
         QtCommon::system->HIDCore().ReloadInputDevices();
         QtCommon::system->ApplySettings();
+    } else if (loader && type == StartGameType::Normal) {
+        Config::LoadGameNetworkBlock(0, filename.toStdString());
     }
 
     if (!PcTrial::Check(PcTrial::Stage::PerGame, filename.toStdString(), title_id)) {
@@ -3610,7 +3642,8 @@ void MainWindow::BootGame(const QString& filename, Service::AM::FrontendAppletPa
         }
     }
 
-    if (loader && Common::Nextendo::OnlinePlayActive()) {
+    if (loader && !Settings::values.block_game_network.GetValue() &&
+        Common::Nextendo::OnlinePlayActive()) {
         QProgressDialog progress(tr("Checking online patches..."), QString{}, 0, 0, this);
         progress.setWindowModality(Qt::ApplicationModal);
         progress.setWindowFlag(Qt::WindowCloseButtonHint, false);
@@ -4110,7 +4143,7 @@ void MainWindow::OnEmulationStopped() {
     nextendo_version_check.reset();
 
     nextendo_social_timer.stop();
-    if (Common::Nextendo::OnlinePlayActive()) {
+    if (Network::LocalRedirect::OnlinePlayAllowed()) {
         const auto post_offline =
             [client_id = Settings::values.nextendo_client_id.GetValue(),
              profile = Service::Account::Nextendo::CurrentProfile(*QtCommon::system)] {
@@ -8108,9 +8141,6 @@ void MainWindow::OnCaptureScreenshot() {
                            .arg(title_id, 16, 16, QLatin1Char{'0'})
                            .arg(date);
 
-    if (!Common::FS::CreateDir(screenshot_path.toStdString()))
-        return;
-
 #ifdef _WIN32
     if (UISettings::values.enable_screenshot_save_as) {
         OnPauseGame();
@@ -8122,7 +8152,30 @@ void MainWindow::OnCaptureScreenshot() {
         }
     }
 #endif
-    render_window->CaptureScreenshot(filename);
+    auto* save = new QFutureWatcher<QString>(QtCommon::emu_thread.get());
+    connect(save, &QFutureWatcher<QString>::finished, this, [this, save, filename] {
+        save->deleteLater();
+        if (save->isCanceled() || !emulation_running || shutdown_game_in_progress ||
+            QtCommon::system->IsShuttingDown()) {
+            return;
+        }
+        const QString error = save->result();
+        QWidget* area = render_window->isVisible() ? render_window : centralWidget();
+        if (error.isEmpty()) {
+            LOG_INFO(Frontend, "Screenshot saved to \"{}\"", filename.toStdString());
+            if (UISettings::values.screenshot_flash && !RunningUnderGamescope()) {
+                Screenshot::Flash(area);
+            }
+            if (UISettings::values.screenshot_sound) {
+                Screenshot::PlayShutter();
+            }
+        } else {
+            LOG_ERROR(Frontend, "Failed to save screenshot to \"{}\": {}", filename.toStdString(),
+                      error.toStdString());
+        }
+        screenshot_notice->ShowScreenshot(area, error);
+    });
+    save->setFuture(render_window->CaptureScreenshot(filename));
 }
 
 void MainWindow::OnReportBug() {
@@ -8145,7 +8198,7 @@ void MainWindow::KeepNextendoSessionAlive() {
 }
 
 void MainWindow::UpdateNextendoSocial() {
-    if (!Common::Nextendo::OnlinePlayActive() || nextendo_social_watcher.isRunning()) {
+    if (!Network::LocalRedirect::OnlinePlayAllowed() || nextendo_social_watcher.isRunning()) {
         return;
     }
     nextendo_social_watcher.setFuture(
@@ -8191,7 +8244,7 @@ void MainWindow::CheckNextendoOnlineStatus() {
 
 void MainWindow::CheckNextendoGameVersion(u64 title_id,
                                          std::optional<std::string> foreground_version) {
-    if (title_id == 0 || !Common::Nextendo::OnlinePlayActive()) {
+    if (title_id == 0 || !Network::LocalRedirect::OnlinePlayAllowed()) {
         nextendo_version_check.reset();
         return;
     }
@@ -8609,6 +8662,8 @@ void MainWindow::UpdateStatusBar() {
         fullscreen_shader_active = enabled && left > 0;
     }
 
+    // The performance overlay reads both status strings from this sample.
+    UpdateFrameGenButton();
     emit statsUpdated(results, shader_notify);
 
     QString fpsText = tr("Game: %1 FPS").arg(std::round(results.average_game_fps), 0, 'f', 0);
@@ -8649,7 +8704,6 @@ void MainWindow::UpdateStatusBar() {
                                                     : QString{});
     ingame_bar->SetStats(results.average_game_fps, frame_gen_fps, results.frametime * 1000.0,
                          at_target, session_status_text);
-    UpdateFrameGenButton();
     UpdateInGameGraphicsSummary();
 }
 
@@ -8803,22 +8857,35 @@ void MainWindow::UpdateFrameGenButton() {
     const bool flyhigh_fallback = selected_type == Settings::FrameGenType::FlyHigh &&
                                   emulation_running &&
                                   frame_gen_state == VideoCore::FrameGenState::MissingFlyHigh;
-    const Settings::FrameGenType shown_type =
-        dlssg_fallback || flyhigh_fallback ? Settings::FrameGenType::OpticalFlow : selected_type;
+    const bool lsfg4_fallback = selected_type == Settings::FrameGenType::Lsfg4 &&
+                                emulation_running &&
+                                frame_gen_state == VideoCore::FrameGenState::Lsfg4Fallback;
+    const Settings::FrameGenType shown_type = dlssg_fallback || flyhigh_fallback || lsfg4_fallback
+                                                  ? Settings::FrameGenType::OpticalFlow
+                                                  : selected_type;
     const QString& type_text =
         ConfigurationShared::frame_gen_type_texts_map.find(shown_type)->second;
     const QString type = shown_type == Settings::FrameGenType::NvidiaDlssG
                              ? QStringLiteral("DLSS-G")
                              : ConfigurationShared::TranslateMapText(translator, type_text).toUpper();
-    const u32 target_rate = Settings::values.frame_gen_target_rate.GetValue();
-    const QString mode = target_rate == 0
-                             ? tr("%1 ×%2").arg(type).arg(Settings::FrameGenMultiplier())
-                             : tr("%1 Auto").arg(type);
-    const QString target = target_rate == 0
-                               ? QString()
-                               : tr(" It adds up to %1 frames per game frame to reach %2 FPS.")
-                                     .arg(Settings::MAX_FRAME_GEN_MULTIPLIER - 1)
-                                     .arg(target_rate);
+    u32 target_rate = Settings::values.frame_gen_target_rate.GetValue();
+    u32 multiplier = Settings::FrameGenMultiplier();
+#ifdef EGLANTINE_STREAMLINE
+    if (emulation_running && frame_gen_state == VideoCore::FrameGenState::NvidiaFrameGen) {
+        // DLSS-G has its own hardware limit and doesn't use the target-rate pacer.
+        multiplier = Vulkan::Streamline::FrameGenGenerated() + 1;
+        target_rate = 0;
+    }
+#endif
+    const QString mode =
+        target_rate == 0 ? tr("%1 ×%2").arg(type).arg(multiplier) : tr("%1 Auto").arg(type);
+    const QString target =
+        target_rate == 0 ? QString()
+        : shown_type == Settings::FrameGenType::Lsfg4
+            ? tr(" LSFG 4.0 adds up to one frame per game frame to reach %1 FPS.").arg(target_rate)
+            : tr(" It adds up to %1 frames per game frame to reach %2 FPS.")
+                  .arg(Settings::MAX_FRAME_GEN_MULTIPLIER - 1)
+                  .arg(target_rate);
 
     if (!emulation_running) {
         frame_gen_status_text = mode;
@@ -8840,20 +8907,26 @@ void MainWindow::UpdateFrameGenButton() {
         unavailable = tr("This build was compiled without frame generation.");
         break;
     case VideoCore::FrameGenState::UnsupportedGpu:
-        unavailable = tr("This GPU lacks Vulkan features LSFG needs (Vulkan memory model and null "
-                         "descriptors). Lichii Optical Flow Frame Generation may still work.");
+        unavailable = tr("This GPU lacks a Vulkan feature required by LSFG. "
+                         "Try Lichii Optical Flow Frame Generation.");
         break;
     case VideoCore::FrameGenState::UnsupportedSurface:
         unavailable = tr("This GPU can't write to the window's swapchain format from a shader, so "
                          "generated frames can't be presented.");
         break;
     case VideoCore::FrameGenState::MissingLosslessDll:
+#ifdef HAS_LSFG4
+        unavailable = tr("Check LSFG 3.1 in Graphics → Frame rate. Import Lossless.dll from "
+                         "your Steam copy of Lossless Scaling.");
+#else
         unavailable = tr("LSFG needs Lossless.dll from Lossless Scaling in the \"lossless\" folder "
                          "of the user directory. It is missing or could not be loaded.");
+#endif
         break;
     case VideoCore::FrameGenState::NvidiaFrameGen:
         break;
     case VideoCore::FrameGenState::MissingFlyHigh:
+    case VideoCore::FrameGenState::Lsfg4Fallback:
         break;
     }
 
@@ -8866,8 +8939,10 @@ void MainWindow::UpdateFrameGenButton() {
     }
 
     const QString fallback =
-        dlssg_fallback ? tr(" NVIDIA DLSS Frame Generation can't run for this game or setup, so "
-                            "Lichii Optical Flow Frame Generation runs instead; the log says why.")
+        dlssg_fallback   ? tr(" NVIDIA DLSS Frame Generation can't run for this game or setup, so "
+                                "Lichii Optical Flow Frame Generation runs instead; the log says why.")
+        : lsfg4_fallback ? tr(" LSFG 4.0 is unavailable. Check Lossless Scaling in Graphics, "
+                              "SDR output and the log. Lichii Optical Flow is running instead.")
         : flyhigh_fallback
             ? tr(" FlyHigh can't run yet (its model is not downloaded, or the log says why), so "
                  "Lichii Optical Flow runs instead. Use the gear next to FlyHigh to open its "
@@ -9140,6 +9215,11 @@ bool MainWindow::ConfirmClose() {
 }
 
 void MainWindow::closeEvent(QCloseEvent* event) {
+    // A spontaneous close comes from the window system (on SteamOS game mode, gamescope);
+    // a non-spontaneous one from the app itself (the Exit hotkey, the menu). Reports of the
+    // exit prompt appearing on its own (#2211) need that origin to go anywhere.
+    LOG_INFO(Frontend, "Close requested: spontaneous={}, exit locked={}", event->spontaneous(),
+             QtCommon::system ? QtCommon::system->GetExitLocked() : false);
     if (!close_pending && !ConfirmClose()) {
         event->ignore();
         return;
