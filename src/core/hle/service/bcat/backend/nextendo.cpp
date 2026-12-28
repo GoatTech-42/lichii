@@ -421,7 +421,8 @@ void Install(const Contents& contents, const fs::path& target, std::string_view 
     }
 }
 
-Outcome Update(u64 title_id, const fs::path& target, const Fetch& fetch) {
+Outcome Update(u64 title_id, const fs::path& target, const Fetch& fetch,
+               std::chrono::steady_clock::time_point deadline) {
     // Recover under the same cross-process lock the install takes below: a second process can be
     // mid-install when this one starts, and restoring the backup over its in-flight stage would
     // clobber both. When the lock stays busy, skip recovery: the process holding it finishes the
@@ -467,7 +468,13 @@ Outcome Update(u64 title_id, const fs::path& target, const Fetch& fetch) {
         // The cache may not exist yet on a first boot; the lock file's folder has to.
         std::error_code ec;
         fs::create_directories(target.parent_path(), ec);
-        const Common::FS::FileLock install_lock{InstallLockPath(target), InstallLockWait};
+        // The fetch spends the same boot deadline, so wait only for what is left of it. With
+        // nothing left the lock is still tried once.
+        const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(
+            deadline - std::chrono::steady_clock::now());
+        const auto wait = std::clamp<std::chrono::milliseconds>(
+            left, std::chrono::milliseconds::zero(), InstallLockWait);
+        const Common::FS::FileLock install_lock{InstallLockPath(target), wait};
         // Only another holder stops the install. Where the lock file can't be opened or locked,
         // install without it, as before.
         if (install_lock.Busy()) {
@@ -505,7 +512,7 @@ void PrepareForGame(u64 title_id) {
     }
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds{15};
     Update(title_id, CacheDirectory(title_id),
-           [deadline](u64 title) { return Download(title, deadline); });
+           [deadline](u64 title) { return Download(title, deadline); }, deadline);
 }
 
 } // namespace Service::BCAT::Nextendo

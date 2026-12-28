@@ -15,6 +15,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <fmt/format.h>
 
+#include "common/fs/file_lock.h"
 #include "core/debugger/nx2_zip.h"
 #include "core/file_sys/vfs/vfs_real.h"
 #include "core/hle/service/bcat/backend/nextendo.h"
@@ -248,6 +249,28 @@ TEST_CASE("Nextendo BCAT installs when the lock file can't be opened", "[core][b
     // A folder in the lock file's place can't be opened as a file.
     fs::create_directories(lock);
     REQUIRE(Update(Splatoon2, target, Serve(Ok(Schedule))) == Outcome::Installed);
+}
+
+TEST_CASE("Nextendo BCAT ends the install lock wait at the deadline", "[core][bcat]") {
+    const TempDir temp;
+    const auto target = temp.Target();
+    auto lock = target;
+    lock += ".nextendo-install.lock";
+    // Another process takes the lock just before the fetch returns.
+    std::optional<Common::FS::FileLock> holder;
+    const Fetch fetch = [&](u64) -> std::optional<Response> {
+        holder.emplace(lock);
+        return Ok(Schedule);
+    };
+    const auto start = std::chrono::steady_clock::now();
+    REQUIRE(Update(Splatoon2, target, fetch, start + std::chrono::milliseconds{200}) ==
+            Outcome::Failed);
+    REQUIRE(holder->Held());
+    REQUIRE(std::chrono::steady_clock::now() - start < std::chrono::seconds{3});
+
+    // No time is left, but a free lock is still taken.
+    holder.reset();
+    REQUIRE(Update(Splatoon2, target, Serve(Ok(Schedule)), start) == Outcome::Installed);
 }
 
 TEST_CASE("Nextendo BCAT installs Violet's event for Scarlet", "[core][bcat]") {

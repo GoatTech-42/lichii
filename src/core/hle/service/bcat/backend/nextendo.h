@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cstddef>
 #include <filesystem>
 #include <functional>
@@ -72,7 +73,10 @@ enum class Outcome {
 
 // The update check before boot: installs the package into target when its SHA-256 differs from
 // the installed one or target holds no directories. Only a valid 200 package changes target.
-Outcome Update(u64 title_id, const std::filesystem::path& target, const Fetch& fetch);
+// The wait for another process's install ends at deadline.
+Outcome Update(u64 title_id, const std::filesystem::path& target, const Fetch& fetch,
+               std::chrono::steady_clock::time_point deadline =
+                   std::chrono::steady_clock::time_point::max());
 
 // <nand>/system/save/bcat/<TITLE ID>, the folder the bcat services read for title_id.
 std::filesystem::path CacheDirectory(u64 title_id);
