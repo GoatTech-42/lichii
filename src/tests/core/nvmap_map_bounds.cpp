@@ -154,11 +154,11 @@ TEST_CASE("nvhost-as-gpu maps up to a handle's aligned size", "[core][nvdrv][nvm
     CHECK(map(0x1F000, 0x1000) == NvResult::BadValue);
     CHECK(handle->pins == pins);
 
-    // Fixed mappings, each into its own reserved big page.
-    const auto map_fixed = [&](s64 buffer_offset, u64 mapping_size) {
+    // Fixed mappings, each into its own reserved page.
+    const auto map_fixed = [&](u32 page_size, s64 buffer_offset, u64 mapping_size) {
         AllocSpace reserve{};
         reserve.pages = 1;
-        reserve.page_size = 0x10000;
+        reserve.page_size = page_size;
         REQUIRE(Call(module, as_fd, 0x4102, reserve) == NvResult::Success);
         MapBufferEx params{};
         params.flags = 1; // Fixed
@@ -168,11 +168,10 @@ TEST_CASE("nvhost-as-gpu maps up to a handle's aligned size", "[core][nvdrv][nvm
         params.offset = static_cast<s64>(reserve.offset);
         return Call(module, as_fd, 0x4106, params);
     };
-    CHECK(map_fixed(0x10000, 0x10000) == NvResult::Success);
-    // The same tail fits in small pages.
-    CHECK(map_fixed(0x1F000, 0x1000) == NvResult::Success);
-    // Even a small page would end past the handle here.
+    CHECK(map_fixed(0x10000, 0x10000, 0x10000) == NvResult::Success);
+    // The same tail fits a small page, but a big page would end past the handle.
+    CHECK(map_fixed(0x1000, 0x1F000, 0x1000) == NvResult::Success);
     const auto fixed_pins = handle->pins;
-    CHECK(map_fixed(0x1F800, 0x800) == NvResult::BadValue);
+    CHECK(map_fixed(0x10000, 0x1F000, 0x1000) == NvResult::BadValue);
     CHECK(handle->pins == fixed_pins);
 }
