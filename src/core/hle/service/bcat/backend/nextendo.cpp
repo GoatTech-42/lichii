@@ -376,6 +376,15 @@ Contents ReadPackage(std::span<const u8> zip, u64 title_id) {
 }
 
 void RecoverInterrupted(const fs::path& target) {
+    std::error_code ec;
+    if (!fs::is_directory(BackupPath(target), ec)) {
+        return;
+    }
+    // Another process can be between its install's two renames: leave the cache to it.
+    const Common::FS::FileLock file_lock{InstallLockPath(target)};
+    if (file_lock.Busy()) {
+        return;
+    }
     std::scoped_lock lock{install_mutex};
     RecoverInterruptedLocked(target);
 }
@@ -433,7 +442,8 @@ Outcome Update(u64 title_id, const fs::path& target, const Fetch& fetch,
         const Common::FS::FileLock recovery_lock{InstallLockPath(target), InstallLockWait};
         // A lock that can't be opened or locked (some network drives) doesn't block recovery.
         if (!recovery_lock.Busy()) {
-            RecoverInterrupted(target);
+            std::scoped_lock lock{install_mutex};
+            RecoverInterruptedLocked(target);
         }
     }
     auto response = fetch(title_id);

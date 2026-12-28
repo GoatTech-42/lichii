@@ -305,6 +305,17 @@ TEST_CASE("Nextendo BCAT restores a cache an interrupted install moved away", "[
         fs::create_directories(target);
         RecoverInterrupted(target);
     }
+    SECTION("after another process let go of the install lock") {
+        auto lock = target;
+        lock += ".nextendo-install.lock";
+        {
+            const Common::FS::FileLock holder{lock};
+            REQUIRE(holder.Held());
+            RecoverInterrupted(target);
+            REQUIRE(fs::exists(backup));
+        }
+        RecoverInterrupted(target);
+    }
     REQUIRE(ReadText(target / "vsdata" / "VSSetting_0.byaml") == "old");
     REQUIRE_FALSE(fs::exists(backup));
 }
