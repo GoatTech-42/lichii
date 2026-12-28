@@ -798,13 +798,6 @@ NvResult nvhost_as_gpu::MapBufferEx(IoctlMapBufferEx& params) {
         return NvResult::BadValue;
     }
 
-    const DAddr base = nvmap.PinHandle(params.handle, false);
-    if (base == 0) {
-        return NvResult::BadValue;
-    }
-    DAddr device_address = DAddr(base + params.buffer_offset);
-    u64 size{params.mapping_size ? params.mapping_size : handle->orig_size};
-
     bool big_page{[&]() {
         if (Common::IsAligned(handle->align, vm.big_page_size)) {
             return true;
@@ -815,6 +808,24 @@ NvResult nvhost_as_gpu::MapBufferEx(IoctlMapBufferEx& params) {
             return false;
         }
     }()};
+
+    u64 size{map_size};
+    // A mapping that isn't fixed covers whole pages, so the rounded length must fit too.
+    if ((params.flags & MappingFlags::Fixed) == MappingFlags::None) {
+        const u64 mapped_size =
+            Common::AlignUp(size, big_page ? vm.big_page_size : VM::LICHII_PAGESIZE);
+        if (mapped_size > handle->aligned_size - static_cast<u64>(params.buffer_offset)) {
+            LOG_WARNING(Service_NVDRV, "Mapping {:#x} bytes at offset {:#x} is outside handle {}",
+                        mapped_size, params.buffer_offset, params.handle);
+            return NvResult::BadValue;
+        }
+    }
+
+    const DAddr base = nvmap.PinHandle(params.handle, false);
+    if (base == 0) {
+        return NvResult::BadValue;
+    }
+    DAddr device_address = DAddr(base + params.buffer_offset);
 
     if ((params.flags & MappingFlags::Fixed) != MappingFlags::None) {
         auto alloc{allocation_map.upper_bound(params.offset)};

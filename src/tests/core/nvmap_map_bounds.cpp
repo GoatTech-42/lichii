@@ -15,6 +15,7 @@
 #include "core/hle/kernel/k_process.h"
 #include "core/hle/kernel/k_thread.h"
 #include "core/hle/service/nvdrv/core/container.h"
+#include "core/hle/service/nvdrv/core/nvmap.h"
 #include "core/hle/service/nvdrv/devices/nvmap.h"
 #include "core/hle/service/nvdrv/nvdrv.h"
 #include "tests/core/system_test_context.h"
@@ -136,4 +137,11 @@ TEST_CASE("nvhost-as-gpu maps up to a handle's aligned size", "[core][nvdrv][nvm
     CHECK(map(0, 0x30000) == NvResult::BadValue);
     CHECK(map(0x20000, 0x10000) == NvResult::BadValue);
     CHECK(map(-0x10000, 0x10000) == NvResult::BadValue);
+
+    // A 4 KiB tail of the handle would be rounded up to a big page that ends past it.
+    const auto handle = module.GetContainer().GetNvMapFile().GetHandle(create.handle);
+    REQUIRE(handle);
+    const auto pins = handle->pins;
+    CHECK(map(0x1F000, 0x1000) == NvResult::BadValue);
+    CHECK(handle->pins == pins);
 }
