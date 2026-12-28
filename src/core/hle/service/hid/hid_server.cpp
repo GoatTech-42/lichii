@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <mutex>
@@ -95,7 +96,7 @@ IHidServer::IHidServer(Core::System& system_, std::shared_ptr<ResourceManager> r
         {83, C<&IHidServer::IsFirmwareUpdateAvailableForSixAxisSensor>, "IsFirmwareUpdateAvailableForSixAxisSensor"},
         {84, C<&IHidServer::EnableSixAxisSensorUnalteredPassthrough>, "EnableSixAxisSensorUnalteredPassthrough"},
         {85, C<&IHidServer::IsSixAxisSensorUnalteredPassthroughEnabled>, "IsSixAxisSensorUnalteredPassthroughEnabled"},
-        {86, &IHidServer::StubReplyZeroed, "StoreSixAxisSensorCalibrationParameter"},
+        {86, &IHidServer::TraceImuCommand, "StoreSixAxisSensorCalibrationParameter"},
         {87, C<&IHidServer::LoadSixAxisSensorCalibrationParameter>, "LoadSixAxisSensorCalibrationParameter"},
         {88, C<&IHidServer::GetSixAxisSensorIcInformation>, "GetSixAxisSensorIcInformation"},
         {89, C<&IHidServer::ResetIsSixAxisSensorDeviceNewlyAssigned>, "ResetIsSixAxisSensorDeviceNewlyAssigned"},
@@ -163,11 +164,11 @@ IHidServer::IHidServer(Core::System& system_, std::shared_ptr<ResourceManager> r
         {310, C<&IHidServer::ResetSevenSixAxisSensorTimestamp>, "ResetSevenSixAxisSensorTimestamp"},
         {311, &IHidServer::StubReplyZeroed, "Unknown311"},
         {312, &IHidServer::StubReplyZeroed, "Unknown312"},
-        {320, &IHidServer::StubReplyZeroed, "EnableNpadImu"}, //21.0.0+
-        {321, &IHidServer::StubReplyZeroed, "DisableNpadImu"}, //21.0.0+
-        {322, &IHidServer::StubReplyZeroed, "Unknown322"},
-        {323, &IHidServer::StubReplyZeroed, "Unknown323"},
-        {324, &IHidServer::StubReplyZeroed, "Unknown324"},
+        {320, &IHidServer::TraceImuCommand, "EnableNpadImu"}, //21.0.0+
+        {321, &IHidServer::TraceImuCommand, "DisableNpadImu"}, //21.0.0+
+        {322, &IHidServer::TraceImuCommand, "Unknown322"},
+        {323, &IHidServer::TraceImuCommand, "Unknown323"},
+        {324, &IHidServer::TraceImuCommand, "Unknown324"},
         {400, C<&IHidServer::IsUsbFullKeyControllerEnabled>, "IsUsbFullKeyControllerEnabled"},
         {401, &IHidServer::StubReplyZeroed, "EnableUsbFullKeyController"},
         {402, &IHidServer::StubReplyZeroed, "IsUsbFullKeyControllerConnected"},
@@ -388,11 +389,12 @@ Result IHidServer::GetXpadIds(Out<u64> out_count,
     LOG_DEBUG(Service_HID, "called");
 
     // This function has been hardcoded since 10.0.0+
-    out_basic_pad_ids[0] = 0;
-    out_basic_pad_ids[1] = 1;
-    out_basic_pad_ids[2] = 2;
-    out_basic_pad_ids[3] = 3;
-    *out_count = 4;
+    // The guest picks the size of the output buffer, so only fill what fits.
+    const u64 count = std::min<u64>(out_basic_pad_ids.size(), 4);
+    for (u64 i = 0; i < count; i++) {
+        out_basic_pad_ids[i] = static_cast<u32>(i);
+    }
+    *out_count = count;
     R_SUCCEED();
 }
 
@@ -432,6 +434,21 @@ Result IHidServer::DeactivateSixAxisSensor(u32 joy_xpad_id) {
 
     // This function has been stubbed since 10.0.0+
     R_SUCCEED();
+}
+
+void IHidServer::TraceImuCommand(HLERequestContext& ctx) {
+    const u32 command = ctx.GetCommand();
+    const u32 bit = 1u << (command == 86 ? 0u : command - 319u);
+    static std::atomic<u32> seen{};
+    // JoyCon2Link Direct motion preview only. With Direct off these stay silent stubs.
+    if (Settings::values.enable_joycon2link_direct.GetValue() &&
+        (seen.fetch_or(bit, std::memory_order_relaxed) & bit) == 0) {
+        LOG_WARNING(Service_HID,
+                    "Motion preview: HID command {} read={} bytes write={} bytes",
+                    command, ctx.CanReadBuffer() ? ctx.GetReadBufferSize() : 0,
+                    ctx.CanWriteBuffer() ? ctx.GetWriteBufferSize() : 0);
+    }
+    StubReplyZeroed(ctx);
 }
 
 Result IHidServer::GetSixAxisSensorLifoHandle(
@@ -1195,10 +1212,10 @@ Result IHidServer::IsVibrationDeviceMounted(
 }
 
 Result IHidServer::SendNx2VibrationValues(
-    u64 unknown, AppletResourceUserId aruid,
+    u64 mode, AppletResourceUserId aruid,
     InArray<Core::HID::VibrationDeviceHandle, BufferAttr_HipcPointer> vibration_handles,
     InArray<Core::HID::VibrationValue, BufferAttr_HipcPointer> vibration_values) {
-    LOG_DEBUG(Service_HID, "called, unknown={}, applet_resource_user_id={}", unknown, aruid.pid);
+    LOG_DEBUG(Service_HID, "called, mode={}, applet_resource_user_id={}", mode, aruid.pid);
 
     // Unlike 206 this never fails: rumble is best effort and the command is only known from
     // captures, so an unexpected handle or layout shouldn't return an error a game may treat as
@@ -1206,7 +1223,7 @@ Result IHidServer::SendNx2VibrationValues(
     const auto count = (std::min)(vibration_handles.size(), vibration_values.size());
     for (std::size_t i = 0; i < count; i++) {
         const auto result = GetResourceManager()->SendVibrationValue(
-            aruid.pid, vibration_handles[i], vibration_values[i]);
+            aruid.pid, vibration_handles[i], vibration_values[i], mode == 2);
         if (result.IsError()) {
             LOG_DEBUG(Service_HID, "failed to send vibration {}, result={:#x}", i, result.raw);
         }
@@ -1230,8 +1247,10 @@ Result IHidServer::SendVibrationValueInMode(std::array<u8, 0x18> raw,
                                 std::isfinite(value.low_frequency) &&
                                 std::isfinite(value.high_frequency);
     constexpr std::array<std::size_t, 2> handle_offsets{0x04, 0x00};
+    u32 mode{};
     const bool has_handle = std::ranges::any_of(handle_offsets, [&](std::size_t offset) {
         std::memcpy(&handle, raw.data() + offset, sizeof(handle));
+        std::memcpy(&mode, raw.data() + (0x04 - offset), sizeof(mode));
         return IsVibrationHandleValid(handle).IsSuccess();
     });
 
@@ -1244,7 +1263,7 @@ Result IHidServer::SendVibrationValueInMode(std::array<u8, 0x18> raw,
         R_SUCCEED();
     }
 
-    const auto result = GetResourceManager()->SendVibrationValue(aruid.pid, handle, value);
+    const auto result = GetResourceManager()->SendVibrationValue(aruid.pid, handle, value, mode == 2);
     if (result.IsError()) {
         LOG_DEBUG(Service_HID, "failed to send vibration, result={:#x}", result.raw);
     }
@@ -1357,6 +1376,9 @@ Result IHidServer::InitializeSevenSixAxisSensor(ClientAppletResourceUserId aruid
                 "called, t_mem_1_size={:#08x}, t_mem_2_size={:#08x}, "
                 "applet_resource_user_id={}",
                 t_mem_1_size, t_mem_2_size, aruid.pid);
+
+    R_UNLESS(t_mem_1, Kernel::ResultInvalidHandle);
+    R_UNLESS(t_mem_2, Kernel::ResultInvalidHandle);
 
     ASSERT_MSG(t_mem_1_size == 0x1000, "t_mem_1_size is not 0x1000 bytes");
     ASSERT_MSG(t_mem_2_size == 0x7F000, "t_mem_2_size is not 0x7F000 bytes");
@@ -1513,6 +1535,7 @@ Result IHidServer::WritePalmaRgbLedPatternEntry(Palma::PalmaConnectionHandle con
 Result IHidServer::WritePalmaWaveEntry(Palma::PalmaConnectionHandle connection_handle,
                                        Palma::PalmaWaveSet wave_set, u64 unknown, u64 t_mem_size,
                                        u64 size, InCopyHandle<Kernel::KTransferMemory> t_mem) {
+    R_UNLESS(t_mem, Kernel::ResultInvalidHandle);
     ASSERT_MSG(t_mem->GetSize() == t_mem_size, "t_mem has incorrect size");
 
     LOG_WARNING(

@@ -25,6 +25,7 @@
 #include <catch2/catch_test_macros.hpp>
 #include <fmt/format.h>
 
+#include "common/fs/path_util.h"
 #include "common/hex_util.h"
 #include "common/logging.h"
 #include "common/scope_exit.h"
@@ -32,6 +33,7 @@
 #include "core/crypto/key_manager.h"
 #include "core/crypto/xts_encryption_layer.h"
 #include "core/file_sys/card_image.h"
+#include "core/file_sys/common_funcs.h"
 #include "core/file_sys/content_archive.h"
 #include "core/file_sys/decrypted_nca.h"
 #include "core/file_sys/errors.h"
@@ -411,6 +413,56 @@ TEST_CASE("RomFS with a valid tree extracts", "[core][file_sys]") {
     const auto file = root->GetFileRelative("a/f");
     REQUIRE(file != nullptr);
     REQUIRE(file->ReadAllBytes() == std::vector<u8>{'h', 'i'});
+}
+
+TEST_CASE("RomFS names that lead out of the extraction directory are not written",
+          "[core][file_sys]") {
+    namespace fs = std::filesystem;
+    const auto temp =
+        fs::temp_directory_path() /
+        fmt::format("lichii-romfs-{}", std::chrono::steady_clock::now().time_since_epoch().count());
+    const auto dump = temp / "dump";
+    REQUIRE(fs::create_directories(dump));
+    SCOPE_EXIT {
+        std::error_code ec;
+        fs::remove_all(temp, ec);
+    };
+    RealVfsFilesystem vfs;
+    const auto output =
+        vfs.OpenDirectory(Common::FS::PathToUTF8String(dump), OpenMode::ReadWrite);
+    REQUIRE(output != nullptr);
+
+    SECTION("A file") {
+        RomFSBuilder romfs;
+        romfs.AddDirectory(0, Empty, Empty, 0, "");
+        romfs.AddFile(0, Empty, "../outside", "hi");
+        const auto extracted = ExtractRomFS(MakeFile(romfs.Build()));
+        REQUIRE(extracted != nullptr);
+        CHECK_FALSE(VfsRawCopyD(extracted, output));
+        CHECK_FALSE(fs::exists(temp / "outside"));
+    }
+    SECTION("A directory") {
+        RomFSBuilder romfs;
+        romfs.AddDirectory(0, Empty, 0x18, Empty, "");
+        romfs.AddDirectory(0, Empty, Empty, 0, "../outside");
+        romfs.AddFile(0x18, Empty, "f", "hi");
+        const auto extracted = ExtractRomFS(MakeFile(romfs.Build()));
+        REQUIRE(extracted != nullptr);
+        CHECK_FALSE(VfsRawCopyD(extracted, output));
+        CHECK_FALSE(fs::exists(temp / "outside"));
+    }
+    SECTION("A directory whose name only starts like the extraction directory's") {
+        CHECK(output->CreateSubdirectory("../dump2") == nullptr);
+        CHECK_FALSE(fs::exists(temp / "dump2"));
+    }
+    SECTION("Names that stay inside are written") {
+        CHECK(VfsRawCopyD(ExtractRomFS(MakeFile(MakeSmallRomFS().Build())), output));
+        CHECK(fs::is_regular_file(dump / "a" / "f"));
+        CHECK(output->CreateFile("..name") != nullptr);
+        CHECK(fs::is_regular_file(dump / "..name"));
+        CHECK(output->CreateFile("a/g") != nullptr);
+        CHECK(fs::is_regular_file(dump / "a" / "g"));
+    }
 }
 
 TEST_CASE("RomFS rejects a directory that is its own sibling", "[core][file_sys]") {
@@ -796,6 +848,29 @@ TEST_CASE("A secondary update program keeps its package's CNMT version", "[boot-
     const auto versions = provider.ListUpdateVersions(Update + 1);
     REQUIRE(versions.size() == 1);
     CHECK(versions.front().version == 0x90000);
+}
+
+TEST_CASE("Manual update registration ignores unsupported content record types", "[boot-version]") {
+    constexpr u64 Update = GetUpdateTitleID(0x0400ABCD00010000ULL);
+    constexpr u32 Version = 0x90000;
+    const auto file = MakeFile({0});
+    ManualContentProvider provider;
+
+    provider.AddEntryWithVersion(TitleType::Update, ContentRecordType::Count, Update, Version,
+                                 "ignored", file);
+    CHECK(provider.ListUpdateVersions(Update).empty());
+    CHECK(provider.ListEntriesFilter(TitleType::Update, {}, Update).empty());
+
+    provider.AddEntryWithVersion(TitleType::Update, ContentRecordType::DeltaFragment, Update,
+                                 Version, "valid", file);
+    provider.AddEntryWithVersion(TitleType::Update, ContentRecordType::Count, Update, Version,
+                                 "ignored", file);
+
+    const auto versions = provider.ListUpdateVersions(Update);
+    REQUIRE(versions.size() == 1);
+    CHECK(versions.front().version_string == "valid");
+    CHECK(provider.GetEntryForVersion(Update, ContentRecordType::DeltaFragment, Version) == file);
+    CHECK(provider.ListEntriesFilter(TitleType::Update, {}, Update).size() == 1);
 }
 
 TEST_CASE("Boot version tolerates an XCI with no secure partition", "[boot-version]") {
@@ -1886,9 +1961,9 @@ VirtualFile MakeText(std::string_view text) {
     return MakeFile(std::vector<u8>(text.begin(), text.end()));
 }
 
-// Applies an IPSwitch text patch to `size` zero bytes.
-std::vector<u8> ApplyIPSwitch(const IPSwitchCompiler& compiler, size_t size) {
-    return compiler.Apply(MakeFile(std::vector<u8>(size)))->ReadAllBytes();
+// Applies an IPSwitch text patch to `size` bytes of `fill`.
+std::vector<u8> ApplyIPSwitch(const IPSwitchCompiler& compiler, size_t size, u8 fill = 0) {
+    return compiler.Apply(MakeFile(std::vector<u8>(size, fill)))->ReadAllBytes();
 }
 
 TEST_CASE("IPSwitch applies a record after an offset shift", "[core][file_sys]") {
@@ -1912,6 +1987,41 @@ TEST_CASE("IPSwitch offset shift without a value does not read the next lines",
     const auto out = ApplyIPSwitch(compiler, 0x40);
     REQUIRE(out[0] == 0xAB);
     REQUIRE(out[0x20] == 0);
+}
+
+TEST_CASE("IPSwitch hex value of one digit is an empty record", "[core][file_sys]") {
+    // Found by fuzz_ips: "4" converts to no bytes, and parsing copied them with memcpy from an
+    // empty vector, a null pointer (undefined behaviour, reported by UBSan only). This pins what
+    // such a line does: an empty record at its offset, which writes nothing and replaces a record
+    // read before it at the same offset.
+    const IPSwitchCompiler compiler{
+        MakeText("@enabled\n00000004 AB\n00000004 4\n0000000a 4\n00000008 CD\n")};
+    // Over 0xFF, so a record that wrote zeros would show.
+    const auto out = ApplyIPSwitch(compiler, 0x10, 0xFF);
+    REQUIRE(out.size() == 0x10);
+    CHECK(out[4] == 0xFF);
+    CHECK(out[0xa] == 0xFF);
+    CHECK(out[8] == 0xCD);
+}
+
+TEST_CASE("IPSwitch empty string replacement leaves the bytes alone", "[core][file_sys]") {
+    // Found by fuzz_ips: applying a record with no bytes called memcpy with its null data()
+    // (undefined behaviour, reported by UBSan only). The test documents what applying it does.
+    const IPSwitchCompiler compiler{MakeText("@enabled\n00000008 ''\n0000000C CD\n")};
+    const auto out = ApplyIPSwitch(compiler, 0x10, 0xFF);
+    REQUIRE(out.size() == 0x10);
+    CHECK(std::all_of(out.begin(), out.begin() + 0xC, [](u8 byte) { return byte == 0xFF; }));
+    CHECK(out[0xC] == 0xCD);
+    CHECK(std::all_of(out.begin() + 0xD, out.end(), [](u8 byte) { return byte == 0xFF; }));
+}
+
+TEST_CASE("IPSwitch empty record past the end of the file changes nothing", "[core][file_sys]") {
+    // Out of range records are only logged; an empty one there must not reach the copy either.
+    const IPSwitchCompiler compiler{MakeText("@enabled\n00000040 ''\n00000044 4\n00000000 CD\n")};
+    const auto out = ApplyIPSwitch(compiler, 0x10, 0xFF);
+    REQUIRE(out.size() == 0x10);
+    CHECK(out[0] == 0xCD);
+    CHECK(std::all_of(out.begin() + 1, out.end(), [](u8 byte) { return byte == 0xFF; }));
 }
 
 
@@ -2134,6 +2244,84 @@ TEST_CASE("NAND install of a card image with only its base game reports the base
     CHECK(ContentManager::InstallContainer(nand.cache, file, &VfsRawCopy) ==
           ContentManager::InstallResult::BaseInstallAttempted);
     CHECK_FALSE(nand.cache.HasEntry(Base, ContentRecordType::Meta));
+}
+
+TEST_CASE("Standalone non-bootable NCAs are not bootable game containers",
+          "[core][file_sys]") {
+    constexpr u64 Base = 0x0100ABCD00010000ULL;
+    constexpr u64 SubProgram = Base + 1;
+    constexpr u64 Switch2Edition = 0x0400F2C0115B6001ULL;
+    constexpr u64 Update = Base | 0x800;
+    constexpr u64 Dlc = Base + 0x1001;
+    constexpr u64 SysModule = 0x0100000000000001ULL;
+    constexpr u64 QLaunch = 0x0100000000001000ULL;
+    constexpr u64 Switch2Home = 0x0400000000001000ULL;
+
+    CHECK(FileSys::IsBaseApplicationTitleID(Base));
+    CHECK(FileSys::IsBaseApplicationTitleID(SubProgram));
+    CHECK(FileSys::IsBaseApplicationTitleID(Switch2Edition));
+    CHECK_FALSE(FileSys::IsBaseApplicationTitleID(0));
+    CHECK_FALSE(FileSys::IsBaseApplicationTitleID(Update));
+    CHECK_FALSE(FileSys::IsBaseApplicationTitleID(Dlc));
+    CHECK_FALSE(FileSys::IsBaseApplicationTitleID(SysModule));
+    CHECK_FALSE(FileSys::IsBaseApplicationTitleID(QLaunch));
+    CHECK_FALSE(FileSys::IsBaseApplicationTitleID(Switch2Home));
+
+    const auto exefs = MakePfs0WithFiles({{"main", {0}}, {"main.npdm", {0}}});
+    const auto non_exefs = MakePfs0WithFiles({{"readme.txt", {0}}});
+
+    const auto make_named = [](std::vector<u8> bytes, std::string name) -> VirtualFile {
+        return std::make_shared<VectorVfsFile>(std::move(bytes), std::move(name));
+    };
+
+    const auto make_bktr = [&](u64 title_id) {
+        auto bytes = MakeDiscoveryNca(title_id, NcaHeader::ContentType::Program, exefs);
+        NcaFsHeader fs{};
+        std::memcpy(&fs, bytes.data() + sizeof(NcaHeader), sizeof(fs));
+        fs.encryption_type = NcaFsHeader::EncryptionType::AesCtrEx;
+        Put(bytes, sizeof(NcaHeader), fs);
+        return make_named(std::move(bytes), "update_bktr.nca");
+    };
+
+    const auto base_nca =
+        make_named(MakeDiscoveryNca(Base, NcaHeader::ContentType::Program, exefs), "base.nca");
+    const auto exe_update_nca =
+        make_named(MakeDiscoveryNca(Update, NcaHeader::ContentType::Program, exefs), "update.nca");
+    const auto bktr_update_nca = make_bktr(Update);
+    const auto dlc_nca =
+        make_named(MakeDiscoveryNca(Dlc, NcaHeader::ContentType::PublicData, non_exefs), "dlc.nca");
+    const auto data_nca =
+        make_named(MakeDiscoveryNca(Dlc, NcaHeader::ContentType::Data, non_exefs), "data.nca");
+    const auto control_nca = make_named(
+        MakeDiscoveryNca(Base, NcaHeader::ContentType::Control, non_exefs), "control.nca");
+    const auto meta_nca =
+        make_named(MakeDiscoveryNca(Base, NcaHeader::ContentType::Meta, non_exefs), "meta.cnmt.nca");
+    const auto manual_nca =
+        make_named(MakeDiscoveryNca(Base, NcaHeader::ContentType::Manual, non_exefs), "manual.nca");
+    const auto sysmodule_nca = make_named(
+        MakeDiscoveryNca(SysModule, NcaHeader::ContentType::Program, exefs), "sysmodule.nca");
+    const auto qlaunch_nca =
+        make_named(MakeDiscoveryNca(QLaunch, NcaHeader::ContentType::Program, exefs), "qlaunch.nca");
+    const auto no_exefs_nca =
+        make_named(MakeDiscoveryNca(Base, NcaHeader::ContentType::Program, non_exefs), "noexefs.nca");
+    const auto corrupt_nca = make_named(std::vector<u8>(0xC00, 0xA5), "corrupt.nca");
+
+    CHECK(Loader::IsBootableGameContainer(base_nca, Loader::FileType::NCA));
+    for (const auto& rejected : {exe_update_nca, bktr_update_nca, dlc_nca, data_nca, control_nca,
+                                 meta_nca, manual_nca, sysmodule_nca, qlaunch_nca, no_exefs_nca,
+                                 corrupt_nca}) {
+        CAPTURE(rejected->GetName());
+        CHECK_FALSE(Loader::IsBootableGameContainer(rejected, Loader::FileType::NCA));
+        CHECK(Loader::GetContainerProgramStatus(rejected, Loader::FileType::NCA) ==
+              Loader::ResultStatus::ErrorNCANotProgram);
+    }
+
+    // Null-file NCA getters must not crash.
+    const NCA null_nca{nullptr};
+    CHECK(null_nca.GetStatus() == Loader::ResultStatus::ErrorNullFile);
+    CHECK(null_nca.GetTitleId() == 0);
+    CHECK(null_nca.GetSDKVersion() == 0);
+    CHECK(null_nca.GetKeyGeneration() == 0);
 }
 
 } // namespace
