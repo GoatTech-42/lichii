@@ -653,6 +653,10 @@ bool IsImageSizeSupported(const ImageInfo& info) noexcept {
     if (CalculateUnswizzledSizeBytes(info) / layers > MaxImageBytes) {
         return false;
     }
+    // A saturated stored stride means the real one doesn't fit, which misplaces every later layer.
+    if (!linear && info.resources.layers > 1 && info.layer_stride == MaxImageBytes) {
+        return false;
+    }
     // Formats are only converted on some devices, where ConvertedSizeFits bounds them.
     // The CPU decoder addresses the slices of a 3D ASTC level in u32.
     if (IsPixelFormatASTC(info.format) && info.type == ImageType::e3D &&
@@ -744,6 +748,16 @@ bool ConvertedSizeFits(const ImageInfo& info) noexcept {
         return true;
     }
     if (IsPixelFormatASTC(info.format)) {
+        // The CPU decoder writes each level as RGBA8 before recompressing it, and addresses that
+        // output in u32.
+        for (s32 level = 0; level < info.resources.levels; ++level) {
+            const Extent3D size = AdjustMipSize(info.size, level);
+            const u64 decoded = SatMul(SatMul(u64{size.width} * size.height, u64{size.depth}),
+                                       SatMul(u64(info.resources.layers), u64{4}));
+            if (decoded > (std::numeric_limits<u32>::max)()) {
+                return false;
+            }
+        }
         return CalculateConvertedSizeBytes(info) <= (std::numeric_limits<u32>::max)();
     }
     u64 texels = 0;

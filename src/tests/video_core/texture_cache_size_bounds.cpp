@@ -104,3 +104,23 @@ TEST_CASE("Texture cache sizes: ordinary images stay exact and accepted", "[vide
     const auto maxwell = MakeInfo(ImageType::e2D, PixelFormat::BC3_UNORM, 4096, 4096, 1, 1, 1);
     REQUIRE(VideoCommon::IsImageSizeSupported(maxwell));
 }
+
+TEST_CASE("Texture cache sizes: a saturated layer stride rejects arrays", "[video_core]") {
+    auto info = MakeInfo(ImageType::e2D, PixelFormat::A8B8G8R8_UNORM, 64, 64, 1, 1, 2);
+    info.layer_stride = 0x4000;
+    REQUIRE(VideoCommon::IsImageSizeSupported(info));
+    info.layer_stride = 0xFFFFFFFF;
+    REQUIRE_FALSE(VideoCommon::IsImageSizeSupported(info));
+    // The stride of a single layer is never used.
+    info.resources.layers = 1;
+    REQUIRE(VideoCommon::IsImageSizeSupported(info));
+}
+
+TEST_CASE("Texture cache sizes: ASTC decode buffer is bounded per level", "[video_core]") {
+    // 17 layers of 8192x8192 decode to more than 4 GiB of RGBA8, even when the recompressed
+    // output is far smaller.
+    auto info = MakeInfo(ImageType::e2D, PixelFormat::ASTC_2D_4X4_UNORM, 8192, 8192, 1, 1, 17);
+    REQUIRE_FALSE(VideoCommon::ConvertedSizeFits(info));
+    info.resources.layers = 8;
+    REQUIRE(VideoCommon::ConvertedSizeFits(info));
+}
