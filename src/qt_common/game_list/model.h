@@ -6,6 +6,8 @@
 #include <memory>
 #include <vector>
 #include <QFileSystemWatcher>
+#include <QPointer>
+#include <QSet>
 #include <QStandardItemModel>
 #include <QStringList>
 #include <QVector>
@@ -67,6 +69,9 @@ public:
     void PopulateAsync(QVector<UISettings::GameDir>& game_dirs);
     void WorkerEvent();
     void SetScanEnabled(bool enabled, bool stop_worker = true);
+    bool IsScanEnabled() const {
+        return scan_enabled;
+    }
 
     bool IsEmpty() const;
 
@@ -99,9 +104,10 @@ private:
     void ShowRowsWhileScanning();
     void ScanRowsAdded();
     void ResetForVerifiedScan();
-    void DonePopulating(const QStringList& watch_list);
+    void DonePopulating(const QStringList& watch_list, const QStringList& missing_paths);
     void FinishRows();
     void SetWatchedPaths(const QStringList& paths);
+    void QueueWatchChange(const QString& path);
     void ScheduleDirectoryChanges();
     void ResetExternalWatcher();
     void StopWorker();
@@ -121,6 +127,8 @@ private:
     bool content_changed = false;
     bool keys_changed = false;
     QStringList changed_paths;
+    QStringList notified_paths;
+    QSet<QString> watched_keys;
 
     std::shared_ptr<FileSys::VfsFilesystem> vfs;
     FileSys::ManualContentProvider* provider;
