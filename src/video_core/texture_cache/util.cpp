@@ -647,7 +647,7 @@ bool IsImageSizeSupported(const ImageInfo& info) noexcept {
     constexpr u64 MaxImageBytes = std::numeric_limits<u32>::max();
     const bool linear = info.type == ImageType::Buffer || info.type == ImageType::Linear;
     // An array may be processed layer by layer (sparse layers), so only a layer of it has to fit.
-    const u64 layers = linear ? 1 : u64(std::max(info.resources.layers, 1));
+    const u64 layers = linear ? 1 : u64((std::max)(info.resources.layers, 1));
     if (CalculateUnswizzledSizeBytes(info) / layers > MaxImageBytes) {
         return false;
     }
