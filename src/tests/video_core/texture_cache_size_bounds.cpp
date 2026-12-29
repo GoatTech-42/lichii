@@ -58,11 +58,15 @@ TEST_CASE("Texture cache sizes: large 3D footprint does not wrap", "[video_core]
     REQUIRE_FALSE(VideoCommon::IsImageSizeSupported(info));
 }
 
-TEST_CASE("Texture cache sizes: multi-layer total does not wrap", "[video_core]") {
+TEST_CASE("Texture cache sizes: an array is bounded by its layer", "[video_core]") {
     const auto info = MakeInfo(ImageType::e2D, PixelFormat::A8B8G8R8_UNORM, 16384, 16384, 1,
                                1, 5);
     REQUIRE(VideoCommon::CalculateUnswizzledSizeBytes(info) == (u64{5} << 30));
-    REQUIRE_FALSE(VideoCommon::IsImageSizeSupported(info));
+    // The total is past 4 GiB, each 1 GiB layer is not: sparse arrays upload layer by layer.
+    REQUIRE(VideoCommon::IsImageSizeSupported(info));
+    // Native BC3 is never converted, so its would-be converted size doesn't reject it.
+    const auto bc3 = MakeInfo(ImageType::e2D, PixelFormat::BC3_UNORM, 8192, 8192, 1, 1, 17);
+    REQUIRE(VideoCommon::IsImageSizeSupported(bc3));
 }
 
 TEST_CASE("Texture cache sizes: ASTC recompressed footprint does not wrap", "[video_core]") {

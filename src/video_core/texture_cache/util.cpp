@@ -645,24 +645,29 @@ u64 CalculateGuestSizeInBytes(const ImageInfo& info) noexcept {
 
 bool IsImageSizeSupported(const ImageInfo& info) noexcept {
     constexpr u64 MaxImageBytes = std::numeric_limits<u32>::max();
-    if (CalculateUnswizzledSizeBytes(info) > MaxImageBytes ||
-        CalculateConvertedSizeBytes(info) > MaxImageBytes) {
+    const bool linear = info.type == ImageType::Buffer || info.type == ImageType::Linear;
+    // An array may be processed layer by layer (sparse layers), so only a layer of it has to fit.
+    const u64 layers = linear ? 1 : u64(std::max(info.resources.layers, 1));
+    if (CalculateUnswizzledSizeBytes(info) / layers > MaxImageBytes) {
         return false;
     }
-    if (info.type == ImageType::Buffer || info.type == ImageType::Linear) {
-        // Their whole footprint is the unswizzled size checked above.
+    // Other formats are only converted on some devices, where ConvertedSizeFits bounds them.
+    if (IsPixelFormatASTC(info.format)) {
+        if (CalculateConvertedSizeBytes(info) > MaxImageBytes) {
+            return false;
+        }
+        // The CPU decoder addresses the slices of a 3D level in u32.
+        if (info.type == ImageType::e3D &&
+            u64{info.size.width} * info.size.height * info.size.depth * 4 > MaxImageBytes) {
+            return false;
+        }
+    }
+    if (linear) {
         return true;
     }
     // The unswizzle/swizzle loops address one layer's bytes in u32.
-    if (CalculateLayerSize(info) > MaxImageBytes ||
-        CalculateLayerStride(info) > MaxImageBytes) {
-        return false;
-    }
-    // The per-layer extents fit u32, so info.layer_stride was stored without truncation.
-    const u64 guest_bytes = info.resources.layers > 1
-                                ? u64{info.layer_stride} * u64(info.resources.layers)
-                                : CalculateLayerSize(info);
-    return guest_bytes <= MaxImageBytes;
+    return CalculateLayerSize(info) <= MaxImageBytes &&
+           CalculateLayerStride(info) <= MaxImageBytes;
 }
 
 u64 CalculateUnswizzledSizeBytes(const ImageInfo& info) noexcept {
@@ -2042,7 +2047,7 @@ void ConvertImage(std::span<const u8> input, const ImageInfo& info, std::span<u8
                 tile_size.height, output.subspan(output_offset));
 
             output_offset += u64{copy.image_extent.width} * copy.image_extent.height *
-                             copy.image_subresource.num_layers *
+                             copy.image_extent.depth * copy.image_subresource.num_layers *
                              BytesPerBlock(PixelFormat::A8B8G8R8_UNORM);
         } else if (astc) {
             // BC1 uses 0.5 bytes per texel
