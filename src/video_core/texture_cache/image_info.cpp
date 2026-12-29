@@ -32,6 +32,8 @@ using VideoCore::Surface::SurfaceType;
 constexpr u32 RescaleHeightThreshold = 288;
 constexpr u32 DownscaleHeightThreshold = 512;
 
+namespace {
+
 // layer_stride is u32 while a descriptor's true stride can exceed 32 bits (array_pitch is a
 // full 32-bit register in 4-byte units, block-linear strides grow past 4 GiB). Saturate on
 // store: an over-range stride must look larger than any real one so IsImageSizeSupported
@@ -39,8 +41,6 @@ constexpr u32 DownscaleHeightThreshold = 512;
 [[nodiscard]] u32 SaturateLayerStride(u64 stride) {
     return static_cast<u32>((std::min)(stride, u64{std::numeric_limits<u32>::max()}));
 }
-
-namespace {
 
 bool IsBC7(PixelFormat format) {
     return format == PixelFormat::BC7_UNORM || format == PixelFormat::BC7_SRGB;

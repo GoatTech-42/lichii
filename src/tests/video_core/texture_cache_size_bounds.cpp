@@ -70,10 +70,10 @@ TEST_CASE("Texture cache sizes: ASTC recompressed footprint does not wrap", "[vi
                                1, 1, 1);
     // 16384x16384 16-byte blocks; the plane-dim product alone is 2^32.
     REQUIRE(VideoCommon::CalculateUnswizzledSizeBytes(info) == (u64{1} << 32));
-    // Recompression setting dependent: BC3 65540^2, BC1 half of that, uncompressed generic
-    // path NumBlocksPerLayer x 4 converted bytes. All exceed the wrapped u32 residue 524304.
+    // Recompression setting dependent: BC3 one byte per texel, BC1 half of that, uncompressed
+    // four bytes per texel.
     const u64 converted = VideoCommon::CalculateConvertedSizeBytes(info);
-    REQUIRE((converted == u64{65540} * 65540 || converted == u64{65540} * 65540 / 2 ||
+    REQUIRE((converted == (u64{1} << 32) || converted == (u64{1} << 31) ||
              converted == (u64{1} << 34)));
     REQUIRE_FALSE(VideoCommon::IsImageSizeSupported(info));
 }
