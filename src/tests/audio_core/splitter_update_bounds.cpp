@@ -30,12 +30,12 @@ constexpr u64 InfoRecordSize{sizeof(SplitterInfo::InParameter)};
 constexpr u64 DataRecordSize{sizeof(SplitterDestinationData::InParameter)};
 
 struct SplitterFixture {
-    SplitterFixture() {
+    explicit SplitterFixture(u32 destinations = 1) {
         // Revision 7: splitter bug fixed (no compat clamp), pre-biquad base record format.
         behaviour.SetUserLibRevision(7);
         AudioCore::AudioRendererParameterInternal params{};
         params.splitter_infos = 1;
-        params.splitter_destinations = 1;
+        params.splitter_destinations = destinations;
         splitter_context.Initialize(behaviour, params, allocator);
     }
 
@@ -124,11 +124,11 @@ TEST_CASE("Splitter updates reject a section smaller than its records",
           "[audio][renderer][splitter]") {
     SplitterFixture fixture;
     std::vector<u8> section;
-    SplitterFixture::WriteSplitterHeader(section, 2, 0);
-    const u64 record_size{InfoRecordSize + 3 * sizeof(s32)};
-    // Only one info record is present, but the header claims two.
-    section.resize(SplitterHeaderSize + record_size, 0);
+    SplitterFixture::WriteSplitterHeader(section, 1, 0);
+    section.resize(SplitterHeaderSize + InfoRecordSize + 3 * sizeof(s32), 0);
     SplitterFixture::WriteInfoRecord(section.data() + SplitterHeaderSize, 0, 0, {});
+    // The header's one record is cut short.
+    section.resize(SplitterHeaderSize + InfoRecordSize - sizeof(u32));
 
     REQUIRE(fixture.RunSplitterUpdate(section) == Service::Audio::ResultInvalidUpdateInfo);
 }
@@ -158,6 +158,35 @@ TEST_CASE("Splitter updates reject out-of-range destination list entries",
                                      {0xFFFFFFFF, 0});
 
     REQUIRE(fixture.RunSplitterUpdate(section) == Service::Audio::ResultInvalidUpdateInfo);
+}
+
+TEST_CASE("Splitter updates reject a repeated destination id", "[audio][renderer][splitter]") {
+    SplitterFixture fixture{2};
+    std::vector<u8> section;
+    SplitterFixture::WriteSplitterHeader(section, 1, 0);
+    section.resize(SplitterHeaderSize + InfoRecordSize + 2 * sizeof(u32) + 3 * sizeof(s32), 0);
+    SplitterFixture::WriteInfoRecord(section.data() + SplitterHeaderSize, 0, 2, {0, 0});
+
+    REQUIRE(fixture.RunSplitterUpdate(section) == Service::Audio::ResultInvalidUpdateInfo);
+}
+
+TEST_CASE("A rejected splitter update keeps the connections it changed",
+          "[audio][renderer][splitter]") {
+    SplitterFixture fixture;
+    fixture.splitter_context.GetInfo(0).ClearNewConnectionFlag();
+    std::vector<u8> section;
+    SplitterFixture::WriteSplitterHeader(section, 1, 1);
+    const u64 info_size{InfoRecordSize + sizeof(u32) + 3 * sizeof(s32)};
+    section.resize(SplitterHeaderSize + info_size + DataRecordSize, 0);
+    SplitterFixture::WriteInfoRecord(section.data() + SplitterHeaderSize, 0, 1, {0});
+    // The destination record is rejected after the info record was applied.
+    SplitterFixture::WriteDataRecord(section.data() + SplitterHeaderSize + info_size, -1, 0, true);
+    REQUIRE(fixture.RunSplitterUpdate(section) == Service::Audio::ResultInvalidUpdateInfo);
+
+    std::vector<u8> empty;
+    SplitterFixture::WriteSplitterHeader(empty, 0, 0);
+    REQUIRE(fixture.RunSplitterUpdate(empty).IsSuccess());
+    REQUIRE(fixture.splitter_context.GetInfo(0).HasNewConnection());
 }
 
 TEST_CASE("Splitter updates apply in-range records", "[audio][renderer][splitter]") {

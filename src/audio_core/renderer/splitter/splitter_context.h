@@ -185,6 +185,8 @@ private:
     SplitterDestinationData* splitter_destinations{};
     /// Number of destinations in buffer
     s32 destinations_count{};
+    /// Whether the last update was rejected, so its new connection flags are not yet used
+    bool update_rejected{};
     /// Is the splitter bug fixed?
     bool splitter_bug_fixed{};
     /// Is explicit previous mix volume reset supported?

@@ -3,6 +3,8 @@
 
 // SPDX-License-Identifier: GPL-2.0-or-later
 
+#include <algorithm>
+
 #include "audio_core/common/audio_renderer_parameter.h"
 #include "audio_core/common/workbuffer_allocator.h"
 #include "audio_core/renderer/behavior/behavior_info.h"
@@ -111,9 +113,14 @@ bool SplitterContext::Update(const u8* input, const u32 section_size) {
         return false;
     }
 
-    for (auto& splitter_info : splitter_infos) {
-        splitter_info.ClearNewConnectionFlag();
+    // A rejected update returns before the mixes rebuild their connections, with some records
+    // possibly applied already. Keep the flags it set until an update goes through.
+    if (!update_rejected) {
+        for (auto& splitter_info : splitter_infos) {
+            splitter_info.ClearNewConnectionFlag();
+        }
     }
+    update_rejected = true;
 
     u32 offset{sizeof(InParameterHeader)};
     offset = UpdateInfo(input, offset, in_params->info_count, section_size);
@@ -124,6 +131,7 @@ bool SplitterContext::Update(const u8* input, const u32 section_size) {
     if (offset == 0) {
         return false;
     }
+    update_rejected = false;
     return true;
 }
 
@@ -327,6 +335,12 @@ bool SplitterContext::RecomposeDestination(SplitterInfo& out_info,
     for (u32 i = 0; i < dest_count; i++) {
         if (destination_ids[i] >= static_cast<u32>(destinations_count)) {
             LOG_ERROR(Service_Audio, "Invalid splitter destination id {}", destination_ids[i]);
+            return false;
+        }
+        // A repeated id would link the list into a cycle that the render loops never leave.
+        const auto earlier = destination_ids.first(i);
+        if (std::ranges::find(earlier, destination_ids[i]) != earlier.end()) {
+            LOG_ERROR(Service_Audio, "Repeated splitter destination id {}", destination_ids[i]);
             return false;
         }
     }
