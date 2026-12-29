@@ -325,7 +325,7 @@ bool SplitterContext::RecomposeDestination(SplitterInfo& out_info,
 
     // The id list indexes the destination array; reject out-of-range entries.
     for (u32 i = 0; i < dest_count; i++) {
-        if (destination_ids[i] >= destinations_count) {
+        if (destination_ids[i] >= static_cast<u32>(destinations_count)) {
             LOG_ERROR(Service_Audio, "Invalid splitter destination id {}", destination_ids[i]);
             return false;
         }
