@@ -8,6 +8,8 @@
 
 #include <array>
 #include <map>
+#include <mutex>
+#include <set>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -23,6 +25,7 @@
 #include <QString>
 
 #include "common/common_types.h"
+#include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/string_util.h"
 #include "frontend_common/play_time_manager.h"
@@ -161,6 +164,18 @@ public:
                 reader.setScaledSize(size.scaled(max_size, Qt::KeepAspectRatio).expandedTo({1, 1}));
             }
             picture = QPixmap::fromImage(reader.read());
+            if (picture.isNull()) {
+                // Once per game: every library refresh makes its items again.
+                static std::mutex logged_mutex;
+                static std::set<u64> logged;
+                const u64 program_id = item->data(ProgramIdRole).toULongLong();
+                std::scoped_lock lock{logged_mutex};
+                if (logged.insert(program_id).second) {
+                    LOG_WARNING(Frontend, "The picture for {:016X} ({} bytes) can't be decoded: {}",
+                                program_id, picture_data.size(),
+                                reader.errorString().toStdString());
+                }
+            }
         }
         const bool has_icon = !picture.isNull();
         if (!has_icon) {
@@ -372,6 +387,12 @@ public:
             const QString path = QString::fromStdString(directory.path);
             icon_name = folder_exists ? "folder" : "bad_folder";
             setData(path, Qt::DisplayRole);
+            if (!folder_exists) {
+                setToolTip(Common::FS::ValidatePath(std::filesystem::path{path.toStdU16String()})
+                               ? QObject::tr("Cannot read this folder. Check its location and permissions.")
+                               : QObject::tr("Path too long. Shorten a folder name or move the folder "
+                                             "closer to the root of the drive."));
+            }
             break;
         }
         default:
