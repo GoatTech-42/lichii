@@ -5450,7 +5450,8 @@ void TextureCache<P>::RefreshContents(Image& image, ImageId image_id) {
         runtime.TransitionImageLayout(image);
         return;
     }
-    if (True(image.flags & ImageFlagBits::Converted) && !ConvertedSizeFits(image.info)) {
+    if (True(image.flags & ImageFlagBits::Converted) &&
+        !ConvertedSizeFits(image.info, True(image.flags & ImageFlagBits::AcceleratedUpload))) {
         LOG_ERROR(HW_GPU, "{} image of {}x{}x{} with {} layers is too large to decode",
                   image.info.format, image.info.size.width, image.info.size.height,
                   image.info.size.depth, image.info.resources.layers);

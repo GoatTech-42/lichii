@@ -57,7 +57,8 @@ struct OverlapResult {
 [[nodiscard]] bool IsImageSizeSupported(const ImageInfo& info) noexcept;
 
 /// False for a BCn, ETC2, EAC or ASTC image whose converted texels CalculateConvertedSizeBytes can't count.
-[[nodiscard]] bool ConvertedSizeFits(const ImageInfo& info) noexcept;
+/// `gpu_decoded` skips the bound on the CPU decoder's intermediate output.
+[[nodiscard]] bool ConvertedSizeFits(const ImageInfo& info, bool gpu_decoded = false) noexcept;
 
 /// True if no 16-byte ASTC block in `data` decodes to alpha below 1.
 [[nodiscard]] bool AstcDataLooksOpaque(std::span<const u8> data) noexcept;

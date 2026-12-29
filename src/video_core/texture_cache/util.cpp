@@ -743,14 +743,14 @@ u64 CalculateConvertedSizeBytes(const ImageInfo& info) noexcept {
                   u64(ConvertedBytesPerBlock(info.format)));
 }
 
-bool ConvertedSizeFits(const ImageInfo& info) noexcept {
+bool ConvertedSizeFits(const ImageInfo& info, bool gpu_decoded) noexcept {
     if (info.type == ImageType::Buffer) {
         return true;
     }
     if (IsPixelFormatASTC(info.format)) {
         // The CPU decoder writes each level as RGBA8 before recompressing it, and addresses that
-        // output in u32.
-        for (s32 level = 0; level < info.resources.levels; ++level) {
+        // output in u32. Accelerated uploads never make that buffer.
+        for (s32 level = 0; !gpu_decoded && level < info.resources.levels; ++level) {
             const Extent3D size = AdjustMipSize(info.size, level);
             const u64 decoded = SatMul(SatMul(u64{size.width} * size.height, u64{size.depth}),
                                        SatMul(u64(info.resources.layers), u64{4}));

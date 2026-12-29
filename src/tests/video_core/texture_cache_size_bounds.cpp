@@ -121,6 +121,10 @@ TEST_CASE("Texture cache sizes: ASTC decode buffer is bounded per level", "[vide
     // output is far smaller.
     auto info = MakeInfo(ImageType::e2D, PixelFormat::ASTC_2D_4X4_UNORM, 8192, 8192, 1, 1, 17);
     REQUIRE_FALSE(VideoCommon::ConvertedSizeFits(info));
+    // An accelerated upload has no such buffer, so only the converted output counts. That fits
+    // unless recompression is off, where it is as large as the decode.
+    const bool recompressed = VideoCommon::CalculateConvertedSizeBytes(info) <= 0xFFFFFFFFULL;
+    REQUIRE(VideoCommon::ConvertedSizeFits(info, true) == recompressed);
     info.resources.layers = 8;
     REQUIRE(VideoCommon::ConvertedSizeFits(info));
 }
