@@ -8,7 +8,6 @@
 #include "core/file_sys/content_archive.h"
 #include "core/file_sys/nca_metadata.h"
 #include "core/file_sys/patch_manager.h"
-#include "core/file_sys/program_metadata.h"
 #include "core/file_sys/registered_cache.h"
 #include "core/file_sys/romfs_factory.h"
 #include "core/hle/service/am/process_creation.h"
@@ -41,8 +40,9 @@ namespace {
 }
 
 [[nodiscard]] inline std::unique_ptr<Process> CreateProcessImpl(std::unique_ptr<Loader::AppLoader>& out_loader, Loader::ResultStatus& out_load_result, Core::System& system, FileSys::VirtualFile file, u64 program_id, u64 program_index) {
-    // Get the appropriate loader to parse this NCA.
-    out_loader = Loader::GetLoader(system, file, program_id, program_index);
+    if (!out_loader) {
+        out_loader = Loader::GetLoader(system, file, program_id, program_index);
+    }
     // Ensure we have a loader which can parse the NCA.
     if (out_loader) {
         // Try to load the process.
@@ -118,19 +118,11 @@ Glue::ApplicationLaunchProperty BuildApplicationLaunchProperty(Core::System& sys
 
 bool IsSwitch2Application(Core::System& system, u64 program_id) {
     auto& storage = system.GetContentProviderUnion();
-    // An installed update is opened without its base: only its RomFS needs one, not its ExeFS.
-    if (const auto update_raw = storage.GetEntryRaw(FileSys::GetUpdateTitleID(program_id),
-                                                    FileSys::ContentRecordType::Program)) {
-        const FileSys::NCA update{update_raw, nullptr, true};
-        const auto exefs =
-            update.GetStatus() == Loader::ResultStatus::Success ? update.GetExeFS() : nullptr;
-        if (const auto npdm = exefs != nullptr ? exefs->GetFile("main.npdm") : nullptr) {
-            FileSys::ProgramMetadata metadata;
-            return metadata.Load(npdm) == Loader::ResultStatus::Success && metadata.IsSwitch2();
-        }
-    }
     const auto nca_raw = storage.GetEntryRaw(program_id, FileSys::ContentRecordType::Program);
-    return nca_raw != nullptr && Core::FindSwitch2Program(nca_raw, program_id, 0).has_value();
+    const auto base =
+        nca_raw != nullptr ? Core::FindSwitch2Program(nca_raw, program_id, 0) : std::nullopt;
+    const FileSys::PatchManager patch{program_id, system.GetFileSystemController(), storage};
+    return patch.GetSwitch2ProgramId(base).has_value();
 }
 
 bool ReinitializeProcess(Core::System& system, Process& process, u64 program_id) {

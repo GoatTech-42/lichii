@@ -13,6 +13,7 @@
 #include "common/concepts.h"
 #include "common/fs/fs_types.h"
 #include "common/fs/fs_util.h"
+#include "common/fs/host_path.h"
 
 namespace Common::FS {
 
@@ -32,16 +33,16 @@ enum class SeekOrigin {
 template <typename FileStream>
 void OpenFileStream(FileStream& file_stream, const std::filesystem::path& path,
                     std::ios_base::openmode open_mode) {
-    file_stream.open(path, open_mode);
+    file_stream.open(NativePath(path), open_mode);
 }
 
 #ifdef _WIN32
 template <typename FileStream, typename Path>
 void OpenFileStream(FileStream& file_stream, const Path& path, std::ios_base::openmode open_mode) {
     if constexpr (IsChar<typename Path::value_type>) {
-        file_stream.open(std::filesystem::path{ToU8String(path)}, open_mode);
+        OpenFileStream(file_stream, std::filesystem::path{ToU8String(path)}, open_mode);
     } else {
-        file_stream.open(std::filesystem::path{path}, open_mode);
+        OpenFileStream(file_stream, std::filesystem::path{path}, open_mode);
     }
 }
 #endif
@@ -288,6 +289,14 @@ public:
     }
 
     /**
+     * Positional binary read at `offset` without modifying CRT stream buffering or taking a
+     * caller-side lock. Intended for concurrent reads on immutable/read-only binary files.
+     * On Windows, calling ReadAt on a non-Read IOFile uses the synchronous CRT handle and must not
+     * be interleaved with stateful FILE* operations.
+     */
+    [[nodiscard]] size_t ReadAt(u64 offset, std::span<u8> data) const;
+
+    /**
      * Writes a span of T data to a file sequentially.
      * This function writes from the current position of the file pointer and
      * advances it by the (count of T * sizeof(T)) bytes successfully written.
@@ -454,6 +463,10 @@ private:
     FileType file_type{};
 
     std::FILE* file = nullptr;
+#ifdef _WIN32
+    // Secondary overlapped handle for concurrent lock-free ReadAt on read-only binary files.
+    void* overlapped_handle = nullptr;
+#endif
 };
 
 } // namespace Common::FS
