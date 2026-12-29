@@ -2,14 +2,22 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 #include <algorithm>
+#include <array>
+#include <cstdio>
 #include <cstdlib>
 #include <exception>
-#include <filesystem>
-#include <system_error>
+#include <string>
+#include <string_view>
+#include <vector>
 #include <QApplication>
+#include <QMessageBox>
 
+#include "common/driver_shader_cache.h"
 #include "common/fs/fs_paths.h"
 #include "common/fs/path_util.h"
+#include "common/net/broken_pipe.h"
+#include "core/launch_params.h"
+#include "frontend_common/settings_transfer.h"
 #include "nx2_switches.h"
 #include "startup_checks.h"
 
@@ -27,13 +35,87 @@
 
 #if defined(__APPLE__)
 #include <climits>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <mach-o/dyld.h>
 #endif
 
 #include "lichii/spotlight/startup_prompt.h"
 #include "lichii/spotlight/theme.h"
+#include "file_open_queue.h"
 #include "main_window.h"
+
+#if defined(__unix__) && !defined(__APPLE__) && !defined(__ANDROID__)
+#include <cstdio>
+#include <QByteArray>
+#include <QLibraryInfo>
+#include <QRegularExpression>
+#include <QString>
+#include <QVersionNumber>
+#include <QtGlobal>
+
+namespace {
+QtMessageHandler g_previous_qt_message_handler = nullptr;
+
+/// The warning Qt's xcb plugin logs from its Xlib I/O error handler (ioErrorHandler in
+/// qxcbconnection_basic.cpp, the same in Qt 6.4 to 6.11):
+///     qWarning("The X11 connection broke: %s (code %d)", str, code);
+/// with str one of the plugin's xcb connection error names. It is uncategorized (category
+/// "default"), and the handler then returns into Xlib's _XDefaultIOError, which calls exit(1).
+/// The plugin's other message, from its event loop (processXcbEvents in qxcbconnection.cpp):
+///     qWarning("The X11 connection broke (error %d). Did the X11 server die?", error);
+/// is followed by exit(1) up to Qt 6.8.2 (checked 6.4.3, 6.5.3, 6.6.3, 6.7.3, 6.8.0, 6.8.2) and by
+/// QGuiApplication::exit() since 6.8.3 (checked 6.8.3, 6.9.0, 6.10.1, 6.11.1), which ends the
+/// event loop and lets main return normally. It matches only when the Qt running is older than
+/// 6.8.3. Only these exact messages match.
+bool IsX11LossFollowedByExit(QtMsgType type, const QMessageLogContext& context,
+                             const QString& message) {
+    if (type != QtWarningMsg || qstrcmp(context.category, "default") != 0 ||
+        !message.startsWith(QStringLiteral("The X11 connection broke"))) {
+        return false;
+    }
+    static const QRegularExpression io_error(QStringLiteral(
+        "^The X11 connection broke: (No error|I/O error|Unsupported extension used|Out of memory|"
+        "Maximum allowed requested length exceeded|Failed to parse display string|"
+        "No such screen on display|Error during FD passing|Unknown error) \\(code -?\\d+\\)$"));
+    if (io_error.match(message).hasMatch()) {
+        return true;
+    }
+    static const QRegularExpression event_loop(QStringLiteral(
+        "^The X11 connection broke \\(error -?\\d+\\)\\. Did the X11 server die\\?$"));
+    static const bool event_loop_exits = QLibraryInfo::version() < QVersionNumber(6, 8, 3);
+    return event_loop_exits && event_loop.match(message).hasMatch();
+}
+
+/// When the X server goes away under a running game (gamescope stopped or killed), Xlib's
+/// default I/O error handler (or, before Qt 6.8.3, the plugin's event loop) ends the process with
+/// exit(1) right after one of the diagnostics above.
+/// exit() runs the static destructors while the emulation threads still use those objects: the
+/// process then crashed in a different thread every time. Nothing can be shown or saved without
+/// the X server anyway, so the process ends at once instead, as gamescope's reaper would end it.
+void EndOnX11ConnectionLoss(QtMsgType type, const QMessageLogContext& context,
+                            const QString& message) {
+    if (g_previous_qt_message_handler != nullptr) {
+        g_previous_qt_message_handler(type, context, message);
+    } else {
+        const QByteArray text = qFormatLogMessage(type, context, message).toLocal8Bit();
+        std::fprintf(stderr, "%s\n", text.constData());
+    }
+    if (IsX11LossFollowedByExit(type, context, message)) {
+        std::fputs("Lichii: X server connection lost, ending the process without exit handlers\n",
+                   stderr);
+        std::fflush(stderr);
+        std::_Exit(1);
+    }
+}
+} // namespace
+#endif
+
+#ifdef _WIN32
+#include <windows.h>
+#include "common/string_util.h"
+#endif
 
 #ifdef _WIN32
 static void OverrideWindowsFont() {
@@ -47,41 +129,98 @@ static void OverrideWindowsFont() {
 }
 #endif
 
-#if defined(__unix__) && !defined(__APPLE__) && !defined(__ANDROID__)
-/// On NVIDIA, Lichii keeps no driver pipeline cache of its own (DriverCachesPipelines) and relies on
-/// the driver's disk cache, whose default limit is 1 GiB for the whole cache folder. A large Ocarina
-/// of Time cache (~20,000 pipelines) fills it, and every boot then compiles the pipelines that no
-/// longer fit again. Before anything loads the driver, give Lichii its own cache folder, so another
-/// application running with the default limit can't trim it, and raise the limit to 10 GiB. A value
-/// the user set for either variable is kept. Other drivers ignore both.
-static void SetUpNvidiaShaderDiskCache() {
-    if (std::getenv("__GL_SHADER_DISK_CACHE_PATH") == nullptr) {
-        const char* const xdg_cache = std::getenv("XDG_CACHE_HOME");
-        const char* const home = std::getenv("HOME");
-        std::filesystem::path base;
-        if (xdg_cache != nullptr && xdg_cache[0] == '/') {
-            base = xdg_cache;
-        } else if (home != nullptr && home[0] == '/') {
-            base = std::filesystem::path{home} / ".cache";
+/// The arguments without those QApplication takes for itself, which it removes before MainWindow
+/// parses the rest: "-stylesheet" would otherwise read as -h and "-reverse" as -v.
+static std::vector<char*> WithoutQtArguments(int argc, char* argv[]) {
+    static constexpr std::array<std::string_view, 16> qt_options_with_value{
+        "-platform", "-platformpluginpath", "-platformtheme", "-plugin", "-qwindowgeometry",
+        "-geometry", "-qwindowtitle",       "-title",         "-qwindowicon", "-icon",
+        "-session",  "-display",            "-name",          "-style",  "-stylesheet",
+        "-qmljsdebugger"};
+    static constexpr std::array<std::string_view, 6> qt_flags{
+        "-reverse", "-testability", "-nograb", "-dograb", "-sync", "-widgetcount"};
+    std::vector<char*> args{argv[0]};
+    for (int i = 1; i < argc; ++i) {
+        std::string_view arg{argv[i]};
+        if (arg.starts_with("--")) {
+            arg.remove_prefix(1);
         }
-        if (!base.empty()) {
-            const std::filesystem::path folder = base / "lichii" / "nvidia";
-            std::error_code ec;
-            std::filesystem::create_directories(folder, ec);
-            if (!ec) {
-                setenv("__GL_SHADER_DISK_CACHE_PATH", folder.c_str(), 0);
+        const auto name = arg.substr(0, arg.find('='));
+        if (std::ranges::find(qt_flags, arg) != qt_flags.end()) {
+            continue;
+        }
+        if (std::ranges::find(qt_options_with_value, name) != qt_options_with_value.end()) {
+            if (name.size() == arg.size()) {
+                ++i;
             }
+            continue;
         }
+        args.push_back(argv[i]);
     }
-    setenv("__GL_SHADER_DISK_CACHE_SIZE", "10737418240", 0);
+    args.push_back(nullptr);
+    return args;
 }
+
+static void PrintInformation(const std::string& text) {
+#ifdef _WIN32
+    // A GUI program has no console of its own. Output redirected to a file or pipe already has a
+    // handle; otherwise write to the console of the shell that started it, if there is one.
+    const HANDLE out = GetStdHandle(STD_OUTPUT_HANDLE);
+    if (out == nullptr || out == INVALID_HANDLE_VALUE || GetFileType(out) == FILE_TYPE_UNKNOWN) {
+        if (!AttachConsole(ATTACH_PARENT_PROCESS) || !freopen("CONOUT$", "w", stdout)) {
+            MessageBoxW(nullptr, Common::UTF8ToUTF16W(text).c_str(), L"Lichii",
+                        MB_OK | MB_ICONINFORMATION);
+            return;
+        }
+        // The shell already printed its prompt: start on a new line.
+        std::fputs("\n", stdout);
+    }
 #endif
+    std::fputs(text.c_str(), stdout);
+    std::fflush(stdout);
+}
+
+/// -h/--help and -v/--version print and exit before Lichii reads its settings or opens a window.
+static bool PrintInformationRequested(int argc, char* argv[]) {
+#if LICHII_ROOM
+    // The dedicated room answers its own --help.
+    if (std::any_of(argv + 1, argv + argc,
+                    [](const char* arg) { return std::string_view{arg} == "--room"; })) {
+        return false;
+    }
+#endif
+    auto args = WithoutQtArguments(argc, argv);
+    const auto text = Core::LaunchInformationText(int(args.size()) - 1, args.data());
+    if (!text) {
+        return false;
+    }
+    PrintInformation(*text);
+    return true;
+}
+
+static void ShowRecoveryFailure(int argc, char* argv[]) {
+    constexpr char message[] =
+        "Could not recover an interrupted settings import. The recovery files were kept; "
+        "check configuration access and restart.";
+    std::fprintf(stderr, "%s\n", message);
+#ifdef _WIN32
+    MessageBoxW(nullptr, Common::UTF8ToUTF16W(message).c_str(), L"Lichii", MB_OK | MB_ICONERROR);
+#else
+#if defined(__unix__) && !defined(__APPLE__)
+    if (qEnvironmentVariableIsEmpty("DISPLAY") && qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY")) {
+        qputenv("DISPLAY", ":0");
+    }
+#endif
+    QApplication app(argc, argv);
+    QMessageBox::critical(nullptr, QStringLiteral("Lichii startup stopped"),
+                          QString::fromUtf8(message));
+#endif
+}
 
 int main(int argc, char* argv[]) {
-#if defined(__unix__) && !defined(__APPLE__) && !defined(__ANDROID__)
-    SetUpNvidiaShaderDiskCache();
-#endif
-    LoadNx2Switches(argv[0]);
+    if (PrintInformationRequested(argc, argv)) {
+        return 0;
+    }
 #if LICHII_ROOM
     bool launch_room = false;
     for (int i = 1; i < argc; i++) {
@@ -91,21 +230,66 @@ int main(int argc, char* argv[]) {
     }
 
     if (launch_room) {
+        Common::SetUpNvidiaShaderDiskCache();
+        LoadNx2Switches(argv[0]);
+        Common::Net::IgnoreBrokenPipes();
         LaunchRoom(argc, argv, true);
         return 0;
     }
 #endif
+    std::string gui_executable;
+#if defined(__APPLE__)
+    {
+        // Resolve the GUI executable for switch lookup without changing argv.
+        std::uint32_t executable_size = 0;
+        _NSGetExecutablePath(nullptr, &executable_size);
+        if (executable_size > 0) {
+            std::vector<char> executable(executable_size);
+            if (_NSGetExecutablePath(executable.data(), &executable_size) == 0) {
+                char resolved[PATH_MAX];
+                if (realpath(executable.data(), resolved)) {
+                    gui_executable = resolved;
+                }
+            }
+        }
+        char resolved[PATH_MAX];
+        if (gui_executable.empty() && argv[0][0] != '/' && realpath(argv[0], resolved)) {
+            gui_executable = resolved;
+        }
+    }
+    // Convert the relative path to an absolute path before the chdir
+    char resolved[PATH_MAX];
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "-u") == 0 || strcmp(argv[i], "-input-profile") == 0) {
+            ++i;
+        } else if (argv[i][0] != '-' && argv[i][0] != '/' && realpath(argv[i], resolved)) {
+            argv[i] = strdup(resolved);
+        }
+    }
+
+    // If you start a bundle (binary) on OSX without the Terminal, the working directory is "/".
+    // But since we require the working directory to be the executable path for the location of
+    // the user folder in the Qt Frontend, we need to cd into that working directory
+    const auto bin_path = Common::FS::GetBundleDirectory() / "..";
+    chdir(Common::FS::PathToUTF8String(bin_path).c_str());
+#endif
+    Common::SetUpNvidiaShaderDiskCache();
+    if (!FrontendCommon::SettingsTransfer::RecoverInterruptedImport()) {
+        ShowRecoveryFailure(argc, argv);
+        return EXIT_FAILURE;
+    }
+    const char* const gui_executable_path =
+        gui_executable.empty() ? argv[0] : gui_executable.c_str();
+    LoadNx2Switches(gui_executable_path);
+    Common::Net::IgnoreBrokenPipes();
 
     bool has_broken_vulkan = false;
-    bool is_child = false;
-    if (CheckEnvVars(&is_child)) {
+    if (CheckEnvVars()) {
         return 0;
     }
 
-    if (StartupChecks(argv[0], &has_broken_vulkan,
-                      Settings::values.perform_vulkan_check.GetValue())) {
-        return 0;
-    }
+    StartupChecks(gui_executable_path, &has_broken_vulkan,
+                  Settings::values.perform_vulkan_check.GetValue());
 
 #ifdef LICHII_CRASH_DUMPS
     Breakpad::InstallCrashHandler();
@@ -135,24 +319,6 @@ int main(int argc, char* argv[]) {
     }
 #endif // _WIN32
 
-#if defined(__APPLE__)
-    // Convert the relative path to an absolute path before the chdir
-    char resolved[PATH_MAX];
-    for (int i = 1; i < argc; ++i) {
-        if (strcmp(argv[i], "-u") == 0 || strcmp(argv[i], "-input-profile") == 0) {
-            ++i;
-        } else if (argv[i][0] != '-' && argv[i][0] != '/' && realpath(argv[i], resolved)) {
-            argv[i] = strdup(resolved);
-        }
-    }
-
-    // If you start a bundle (binary) on OSX without the Terminal, the working directory is "/".
-    // But since we require the working directory to be the executable path for the location of
-    // the user folder in the Qt Frontend, we need to cd into that working directory
-    const auto bin_path = Common::FS::GetBundleDirectory() / "..";
-    chdir(Common::FS::PathToUTF8String(bin_path).c_str());
-#endif
-
 #ifdef __unix__
     // Set the DISPLAY variable in order to open web browsers
     // TODO (lat9nq): Find a better solution for AppImages to start external applications
@@ -173,9 +339,6 @@ int main(int argc, char* argv[]) {
     QCoreApplication::setAttribute(Qt::AA_DisableWindowContextHelpButton);
 #endif
 
-    // Enables the core to make the qt created contexts current on std::threads
-    QCoreApplication::setAttribute(Qt::AA_DontCheckOpenGLContextThreadAffinity);
-
 #ifdef _WIN32
     // A native window (the render widget's, for the graphics surface) would otherwise make its
     // siblings native too: the loading screen and the game list, next to GRenderWindow. In
@@ -188,6 +351,13 @@ int main(int argc, char* argv[]) {
     QApplication::setStyle(QStringLiteral("windowsvista"));
 #endif
 
+#if defined(__unix__) && !defined(__APPLE__) && !defined(__ANDROID__)
+    // The handler only sees the X11 connection loss diagnostics while warnings of Qt's "default"
+    // category are on: Qt drops filtered messages before calling it. Lichii doesn't filter them,
+    // but with QT_LOGGING_RULES="default.warning=false" (or a rule that covers it) the process
+    // ends through exit() as it did before this handler.
+    g_previous_qt_message_handler = qInstallMessageHandler(EndOnX11ConnectionLoss);
+#endif
     QApplication app(argc, argv);
 
 #ifdef _WIN32
@@ -210,9 +380,14 @@ int main(int argc, char* argv[]) {
     // generating shaders
     setlocale(LC_ALL, "C");
 
+    FileOpenQueue file_open_queue;
+    app.installEventFilter(&file_open_queue);
+
     try {
         MainWindow main_window{has_broken_vulkan};
         main_window.show();
+        file_open_queue.SetTarget([&] { return main_window.CanOpenFile(); },
+                                  [&](const QString& file) { main_window.OpenFile(file); });
         app.connect(&app, &QGuiApplication::applicationStateChanged, &main_window,
                     &MainWindow::OnAppFocusStateChanged);
         return app.exec();
