@@ -45,6 +45,7 @@ void SplitterContext::Setup(std::span<SplitterInfo> splitter_infos_, const u32 s
     info_count = splitter_info_count_;
     splitter_destinations = splitter_destinations_;
     destinations_count = destination_count_;
+    listed_destinations.assign(destination_count_, false);
     splitter_bug_fixed = splitter_bug_fixed_;
     splitter_prev_volume_reset_supported = behavior.IsSplitterPrevVolumeResetSupported();
     splitter_biquad_param_supported = behavior.IsBiquadFilterParameterForSplitterEnabled();
@@ -331,18 +332,22 @@ bool SplitterContext::RecomposeDestination(SplitterInfo& out_info,
 
     std::span<const u32> destination_ids{reinterpret_cast<const u32*>(&info_header[1]), dest_count};
 
-    // The id list indexes the destination array; reject out-of-range entries.
-    for (u32 i = 0; i < dest_count; i++) {
-        if (destination_ids[i] >= static_cast<u32>(destinations_count)) {
-            LOG_ERROR(Service_Audio, "Invalid splitter destination id {}", destination_ids[i]);
-            return false;
+    // The id list indexes the destination array; reject out-of-range entries, and repeated ones,
+    // which would link the list into a cycle that the render loops never leave.
+    u32 checked{0};
+    for (; checked < dest_count; checked++) {
+        const u32 id{destination_ids[checked]};
+        if (id >= static_cast<u32>(destinations_count) || listed_destinations[id]) {
+            LOG_ERROR(Service_Audio, "Invalid or repeated splitter destination id {}", id);
+            break;
         }
-        // A repeated id would link the list into a cycle that the render loops never leave.
-        const auto earlier = destination_ids.first(i);
-        if (std::ranges::find(earlier, destination_ids[i]) != earlier.end()) {
-            LOG_ERROR(Service_Audio, "Repeated splitter destination id {}", destination_ids[i]);
-            return false;
-        }
+        listed_destinations[id] = true;
+    }
+    for (u32 i = 0; i < checked; i++) {
+        listed_destinations[destination_ids[i]] = false;
+    }
+    if (checked != dest_count) {
+        return false;
     }
 
     auto head{&splitter_destinations[destination_ids[0]]};

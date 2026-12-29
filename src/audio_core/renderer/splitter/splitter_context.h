@@ -6,6 +6,7 @@
 #pragma once
 
 #include <span>
+#include <vector>
 
 #include "audio_core/renderer/splitter/splitter_destinations_data.h"
 #include "audio_core/renderer/splitter/splitter_info.h"
@@ -187,6 +188,8 @@ private:
     s32 destinations_count{};
     /// Whether the last update was rejected, so its new connection flags are not yet used
     bool update_rejected{};
+    /// Marks the ids of the destination list being checked, all clear between lists
+    std::vector<bool> listed_destinations{};
     /// Is the splitter bug fixed?
     bool splitter_bug_fixed{};
     /// Is explicit previous mix volume reset supported?
