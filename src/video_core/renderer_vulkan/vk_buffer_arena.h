@@ -28,7 +28,11 @@ class Scheduler;
 class BufferArena {
 public:
     enum class Barrier : u8 { PreCopy, PostCopy, HostRead };
-    enum class CopyMode : u8 { Plain, Batched, UploadBuffer };
+    /// ListSlots: Nx2ListSlots::RecordCopies' copy with its barriers, by the scheduler's
+    /// ComputeBufferCopy when it has one. ValueSync: a query value copy by the scheduler's
+    /// ComputeBufferCopy (it must have one), between PreCopyBarrier's and PostCopyBarrier's
+    /// barriers with the compute stage.
+    enum class CopyMode : u8 { Plain, Batched, UploadBuffer, ListSlots, ValueSync };
 
     explicit BufferArena(const Device& device, Scheduler& scheduler);
     ~BufferArena();
@@ -47,6 +51,7 @@ public:
     void IndexTable(VkBuffer src, VkDeviceSize src_offset, VkBuffer dst, VkDeviceSize size);
     /// tracked: skipped while the same buffer is still bound in the command buffer.
     void BindIndex(VkBuffer buffer, VkDeviceSize offset, VkIndexType type, bool tracked);
+    void BindRestartIndex(VkBuffer buffer, VkDeviceSize offset, VkIndexType type, u32 marker);
     void BindVertex(u32 index, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize size,
                     VkDeviceSize stride, bool extended);
     void BindVertices(u32 first, std::span<const VkBuffer> buffers, std::span<const u64> offsets,
@@ -68,14 +73,47 @@ public:
     void CheckVertexReads(const VertexReads& reads);
 
     /// The stamp of what is recorded now (buffer usage, the buffer staging pool).
-    [[nodiscard]] u64 Now() const noexcept;
+    [[nodiscard]] u64 Now() const noexcept {
+        if (enabled) [[likely]] {
+            return clock.Now();
+        }
+        return NowSlow();
+    }
     [[nodiscard]] bool IsFree(u64 stamp) const noexcept;
+    /// Returns cached mapped cursor when fresh, or ~0ULL to force a slow check/refresh.
+    [[nodiscard]] u64 MappedFast(u64 now) const noexcept {
+        if (enabled && (now >> 6) == back_clock_stamp) [[likely]] {
+            return back_mapped_cache;
+        }
+        return ~u64{0};
+    }
+    /// Returns cached GPU completed tick (valid after MappedFast != ~0ULL or IsFreeFast).
+    [[nodiscard]] u64 GpuTickFast() const noexcept {
+        return back_gpu_tick_cache;
+    }
+    /// Conservative fast check for buffer usage tracking on the buffer cache's owner:
+    /// caches the cross-core mapped cursor and known GPU tick every few stamps.
+    [[nodiscard]] bool IsFreeFast(u64 stamp, u64 now) const noexcept {
+        if (enabled && (now >> 6) == back_clock_stamp) [[likely]] {
+            if (stamp > back_mapped_cache) [[likely]] {
+                return false;
+            }
+            return clock.TickAt(stamp, back_mapped_cache) <= back_gpu_tick_cache;
+        }
+        return IsFreeFastSlow(stamp, now);
+    }
     /// The tick a stamp went in, or a later one; nullopt while it is not mapped.
     [[nodiscard]] std::optional<u64> TickOf(u64 stamp) const noexcept;
     /// With the arena on, the buffer staging pool's clock; null otherwise.
     [[nodiscard]] const VideoCommon::ArenaClock* Clock() const noexcept {
         return enabled ? &clock : nullptr;
     }
+
+    /// The host GPU completes the buffer write stamped `stamp` before what is recorded next. The
+    /// back can't submit the write while it collects for GPURender: the packet waits for it.
+    void WaitForWrite(u64 stamp);
+    /// GPURender, before it records a packet: the wait its commands ask for (TakeWriteWait).
+    void PlayWriteWait(u64 stamp);
 
     /// Plays the queued commands. Scheduler entry points call PlayPending.
     void Play();
@@ -101,8 +139,20 @@ public:
         collect_stamp = 0;
         return stamp;
     }
-    /// GPURender: plays what the back collected for a draw, stamped `stamp`.
+    /// GPURender: plays what the back collected, stamped `stamp`.
     void PlayCollected(const VideoCommon::CommandArena& commands, u64 stamp);
+    /// GPURender: the work stamped `stamp` is recorded. For a draw, call it once the draw itself is
+    /// and not where its buffer commands are played: a submission in between moves the draw to a
+    /// later tick, and the back would take what it reads for free too early.
+    void MapCollected(u64 stamp);
+    /// GPURender: plays what the back collected for a draw, whose stamp is mapped later.
+    /// When `ensure_vertex_mask` is non-zero, any enabled vertex buffer binding not yet bound in
+    /// the current Vulkan command buffer epoch is rebound from GPURender's shadow cache.
+    void PlayDrawCommands(const VideoCommon::CommandArena& commands, u32 ensure_vertex_mask);
+    /// GPURender: a submission followed PlayDrawCommands: binds the draw's index and vertex buffers
+    /// in the new command buffer.
+    void BindDrawBuffersAgain(const VideoCommon::CommandArena& commands, u32 ensure_vertex_mask);
+    void RebindVerticesIfNewCommandBuffer(u32 enabled_mask);
     /// Once a frame: frees the stamp of commands that ran without the arena.
     void TickFrame();
 
@@ -160,6 +210,7 @@ private:
         Fill,
         IndexTable,
         BindIndex,
+        BindRestartIndex,
         BindVertex,
         BindVertices,
         BindTransformFeedback,
@@ -201,6 +252,12 @@ private:
         VkIndexType type;
         bool tracked;
     };
+    struct BindRestartIndexBody {
+        VkBuffer buffer;
+        VkDeviceSize offset;
+        VkIndexType type;
+        u32 marker;
+    };
     struct BindVertexBody {
         VkBuffer buffer;
         VkDeviceSize offset;
@@ -233,13 +290,15 @@ private:
     void Exec(const FillBody& body, std::span<const u8>);
     void Exec(const IndexTableBody& body, std::span<const u8>);
     void Exec(const BindIndexBody& body, std::span<const u8>);
+    void Exec(const BindRestartIndexBody& body, std::span<const u8>);
     void Exec(const BindVertexBody& body, std::span<const u8>);
     void Exec(const BindVerticesBody& body, std::span<const VertexBinding> bindings);
     void Exec(const BindFeedbackBody& body, std::span<const VertexBinding> bindings);
     void Exec(const VertexReads& body, std::span<const u8>);
     void NoteVerticesBound(u32 first, size_t count);
 
-    void PlayRecords(const VideoCommon::CommandArena& commands);
+    void PlayRecords(const VideoCommon::CommandArena& commands,
+                     std::optional<VertexReads>* deferred_vertex_reads = nullptr);
 
     static inline thread_local BufferArena* pending{};
     static inline thread_local VideoCommon::CommandArena* collecting{};
@@ -250,12 +309,23 @@ private:
     static inline std::atomic<bool> checks_records{};
     static inline thread_local bool playing{};
 
+    [[nodiscard]] u64 NowSlow() const noexcept;
+    [[nodiscard]] bool IsFreeFastSlow(u64 stamp, u64 now) const noexcept;
+
     const Device& device;
     Scheduler& scheduler;
     const bool enabled;
+    /// vkCmdBindVertexBuffers2 is given strides only when graphics pipelines take them from it
+    /// (VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE). With dynamic vertex input they have
+    /// VK_DYNAMIC_STATE_VERTEX_INPUT_EXT instead and vkCmdSetVertexInputEXT sets the same strides:
+    /// strides given here too are state the pipeline has static (VUID-vkCmdDraw-None-08608).
+    const bool pass_strides;
     VideoCommon::CommandArena queued;
     VideoCommon::CommandArena play;
     VideoCommon::ArenaClock clock;
+    mutable u64 back_clock_stamp{};
+    mutable u64 back_mapped_cache{};
+    mutable u64 back_gpu_tick_cache{};
 
     /// The index buffer bound last, at scheduler recording epoch bound_index_epoch (PR #161).
     VkBuffer bound_index_buffer = VK_NULL_HANDLE;
@@ -263,6 +333,21 @@ private:
     VkIndexType bound_index_type = VK_INDEX_TYPE_UINT32;
     u64 bound_index_epoch = 0;
     bool bound_index_valid = false;
+
+    /// Per-slot vertex buffers bound last, keyed by scheduler recording epoch, so unlent draws
+    /// avoid dirtying all vertex bindings on every draw and skip redundant binds in the same epoch.
+    struct BoundVertexState {
+        VkBuffer buffer = VK_NULL_HANDLE;
+        VkDeviceSize offset = 0;
+        VkDeviceSize size = 0;
+        VkDeviceSize stride = 0;
+        u64 epoch = 0;
+        bool extended = false;
+        bool valid = false;
+    };
+    std::array<BoundVertexState, 32> bound_vertices{};
+    u64 last_vertex_epoch = 0;
+    u32 bound_in_epoch_mask = 0;
 
     /// EDEN_NX2_VERTEX_BIND_CHECK: the vertex buffers bound in the current command buffer, and
     /// what the check found.

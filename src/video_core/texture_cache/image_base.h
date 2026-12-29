@@ -71,6 +71,8 @@ enum class ImageFlagBits : u32 {
     /// has nowhere else to put it): its layers are uploaded as they are written like the sparse
     /// ones, where a full upload of it is over a gigabyte.
     StreamedLayers = 1 << 27,
+    /// Some refused_layers are due: the next refresh uploads them, unless the GPU writes first.
+    RefusedLayersDue = 1 << 28,
 };
 DECLARE_ENUM_FLAG_OPERATORS(ImageFlagBits)
 
@@ -127,6 +129,10 @@ struct ImageBase {
         return has_scaled;
     }
 
+    [[nodiscard]] bool RefusesScale() const noexcept {
+        return scale_refused || alias_scale_refused;
+    }
+
     ImageInfo info;
 
     u64 guest_size_bytes = 0;
@@ -137,11 +143,26 @@ struct ImageBase {
     /// Large layered images uploaded by layer: one bit per layer written since the last upload
     /// while CpuModified. Empty while CpuModified means the whole image.
     std::vector<u64> dirty_layers;
+    /// SparseLayers images: written layers that got no device memory, or whose upload failed
+    /// (RetryRefusedLayers), one bit each. Cleared by a GPU write, which they must not be
+    /// uploaded over.
+    std::vector<u64> refused_layers;
     /// SparseTiles images: the guest byte ranges (offset, size) written since the last upload while
     /// CpuModified. Empty while CpuModified means all of it that can hold data.
     std::vector<std::pair<u64, u64>> dirty_ranges;
+    /// Layers / guest byte ranges replaced by guest CPU writes while gpu_written remained true
+    /// (UploadsByLayer / SparseTiles). Survive RefreshContents because host uploads read guest
+    /// memory without rewriting it; cleared on MarkModification or when gpu_written is cleared.
+    std::vector<u64> cpu_replaced_layers;
+    std::vector<std::pair<u64, u64>> cpu_replaced_ranges;
     u64 scale_tick = 0;
     bool has_scaled = false;
+    /// Its scaled copy got no memory, or the host can't scale it: the image stays at its own size
+    /// and never asks again.
+    bool scale_refused = false;
+    /// That happened to an image it reaches through aliases. It stays until the end of the frame
+    /// in which that one, or one between them, is deleted.
+    bool alias_scale_refused = false;
 
     /// The channel and GPU address space whose page table RegisterImage put the image in.
     size_t channel = 0;
@@ -167,24 +188,36 @@ struct ImageBase {
     /// after it are bytes it holds older copies of, unless it rendered over them itself (which the
     /// cache can't tell from a render elsewhere in it).
     u64 load_tick = 0;
-    /// frame_tick + 1 of the first frame a render pass other than a clear wrote it, or 0.
+    /// The cache's modification counter when the buffer cache's buffer last held all the image
+    /// did (PrepareComputeStorageWrite, SyncComputeStorageWrite, NoteBufferReplaced). While the
+    /// image has no newer modification_tick, the buffer's bytes are the same or newer: writes that
+    /// only reach the buffer don't tell the image.
+    u64 buffer_tick = 0;
+    /// frame_tick + 1 of the first frame a render pass other than a clear wrote it since the guest
+    /// last did, or 0.
     u64 first_written_frame = 0;
     bool xenoblade_gob_view = false;
+    /// The GPU wrote this image (MarkModification). Unlike GpuModified, a flush back to guest
+    /// memory keeps it: those bytes stay in this image's GOB order.
+    bool gpu_written = false;
     /// Levels whose every layer a shader last wrote through a storage view. Any other GPU write
     /// (render pass, clear, copy, alias copy) and an upload from guest memory clear them.
     u32 storage_written_levels = 0;
     size_t lru_index = SIZE_MAX;
+    u64 last_lru_tick = ~u64{0};
 
     std::array<u32, MAX_MIP_LEVELS> mip_level_offsets{};
 
-    std::vector<ImageViewInfo> image_view_infos;
-    std::vector<ImageViewId> image_view_ids;
+    boost::container::small_vector<ImageViewInfo, 4> image_view_infos;
+    boost::container::small_vector<ImageViewId, 4> image_view_ids;
+    boost::container::small_vector<ImageViewInfo, 4> alternate_image_view_infos;
+    boost::container::small_vector<ImageViewId, 4> alternate_image_view_ids;
 
     boost::container::small_vector<u32, 16> slice_offsets;
     boost::container::small_vector<SubresourceBase, 16> slice_subresources;
 
-    std::vector<AliasedImage> aliased_images;
-    std::vector<ImageId> overlapping_images;
+    boost::container::small_vector<AliasedImage, 2> aliased_images;
+    boost::container::small_vector<ImageId, 2> overlapping_images;
     ImageMapId map_view_id{};
 };
 
