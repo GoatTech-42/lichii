@@ -187,9 +187,13 @@ Result InfoUpdater::UpdateVoices(VoiceContext& voice_context,
         // and each one indexes a renderer array: the context holds its own voices and states,
         // and voice_states above holds only MaxChannels entries. Reject an update that steps
         // outside them instead of reading or writing out of bounds.
-        if (in_param.id >= voice_count || in_param.channel_count > MaxChannels) {
-            LOG_ERROR(Service_Audio, "Invalid voice update: voice id={}, channel count={}",
-                      in_param.id, in_param.channel_count);
+        // A voice in use needs a channel to hold its wave buffer state, and flushing indexes
+        // the wave buffers from the guest's current index.
+        if (in_param.id >= voice_count || in_param.channel_count == 0 ||
+            in_param.channel_count > MaxChannels || in_param.wave_buffer_index >= MaxWaveBuffers) {
+            LOG_ERROR(Service_Audio,
+                      "Invalid voice update: voice id={}, channel count={}, wave buffer index={}",
+                      in_param.id, in_param.channel_count, in_param.wave_buffer_index);
             return Service::Audio::ResultInvalidUpdateInfo;
         }
 

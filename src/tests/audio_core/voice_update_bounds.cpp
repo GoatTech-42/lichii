@@ -42,7 +42,8 @@ struct VoiceUpdateFixture {
 
     // Build an input buffer holding one voice update with the given id, channel count and
     // first channel resource id, then run the voices section over it.
-    Result RunVoiceUpdate(u32 voice_id, u32 channel_count, u32 first_resource_id, bool is_new) {
+    Result RunVoiceUpdate(u32 voice_id, u32 channel_count, u32 first_resource_id, bool is_new,
+                          u16 wave_buffer_index = 0) {
         std::vector<u8> input(0x40 + RecordSize, 0);
         std::vector<u8> output(0x40 + sizeof(VoiceInfo::OutStatus), 0);
 
@@ -60,6 +61,7 @@ struct VoiceUpdateFixture {
         record->is_new = is_new;
         record->in_use = true;
         record->channel_count = channel_count;
+        record->wave_buffer_index = wave_buffer_index;
         record->channel_resource_ids.fill(0);
         record->channel_resource_ids[0] = first_resource_id;
 
@@ -102,6 +104,20 @@ TEST_CASE("Voice updates reject an out-of-range channel resource id",
 
     // One past the end of the context's voice state array.
     REQUIRE(fixture.RunVoiceUpdate(0, 1, StateCount, true) ==
+            Service::Audio::ResultInvalidUpdateInfo);
+}
+
+TEST_CASE("Voice updates reject a voice in use with no channels", "[audio][renderer][voice]") {
+    VoiceUpdateFixture fixture;
+
+    REQUIRE(fixture.RunVoiceUpdate(0, 0, 0, false) == Service::Audio::ResultInvalidUpdateInfo);
+}
+
+TEST_CASE("Voice updates reject a wave buffer index past the voice's buffers",
+          "[audio][renderer][voice]") {
+    VoiceUpdateFixture fixture;
+
+    REQUIRE(fixture.RunVoiceUpdate(0, 1, 0, false, AudioCore::MaxWaveBuffers) ==
             Service::Audio::ResultInvalidUpdateInfo);
 }
 
