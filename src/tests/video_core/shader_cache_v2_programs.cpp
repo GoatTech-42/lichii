@@ -572,14 +572,14 @@ TEST_CASE("Shader cache v2: boot strike count reads back what was written",
     // Empty, as an in-flight load (or a build that kept no count) leaves it
     { const std::ofstream stream(marker, std::ios::binary); }
     REQUIRE(VideoCommon::ReadBootStrikes(marker) == 1);
-    VideoCommon::WriteBootStrikes(marker, 3);
+    REQUIRE(VideoCommon::WriteBootStrikes(marker, 3));
     REQUIRE(VideoCommon::ReadBootStrikes(marker) == 3);
     // Content a crash cut short reads as one strike
     {
         std::ofstream stream(marker, std::ios::binary | std::ios::trunc);
-        stream << "3\x00";
+        stream.write("3\0", 2);
     }
-    REQUIRE(VideoCommon::ReadBootStrikes(marker) == 3);
+    REQUIRE(VideoCommon::ReadBootStrikes(marker) == 1);
     {
         std::ofstream stream(marker, std::ios::binary | std::ios::trunc);
         stream << "garbage";

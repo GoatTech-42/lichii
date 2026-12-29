@@ -1231,6 +1231,11 @@ void PipelineCache::ClearBootStrikes() {
     if (!boot_lock || !boot_lock->Held() || boot_marker.empty()) {
         return;
     }
+    // A save may replace the file while this waits, so the flag is read again under the lock.
+    std::unique_lock preserve_lock{unread_driver_blob_mutex, std::defer_lock};
+    if (keep_unread_driver_blob) {
+        preserve_lock.lock();
+    }
     if (keep_unread_driver_blob) {
         // This session stayed healthy on the fresh cache, not on the blob it never read. Move
         // that blob aside before the strikes go, or the next boot reads the same suspect blob
@@ -1704,7 +1709,7 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
     boot_lock_path += ".lock";
     boot_lock = std::make_unique<Common::FS::FileLock>(boot_lock_path);
     const u32 boot_strikes = boot_lock->Held() ? VideoCommon::ReadBootStrikes(boot_marker) : 0;
-    const auto [build_at_boot, read_driver_cache] =
+    auto [build_at_boot, read_driver_cache] =
         VideoCommon::PlanBootCache(boot_lock->Held(), boot_lock->Busy(), boot_strikes);
     if (boot_lock->Busy()) {
         LOG_WARNING(Render_Vulkan, "Shader cache v2: another emulator is loading this title's "
@@ -1723,8 +1728,12 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
     }
     // Written before any driver work (the driver blob load below included): a crash anywhere
     // after this point leaves the marker, and the strike count it carries, for the next boot.
-    if (boot_lock->Held()) {
-        VideoCommon::WriteBootStrikes(boot_marker, boot_strikes + 1);
+    if (boot_lock->Held() && !VideoCommon::WriteBootStrikes(boot_marker, boot_strikes + 1)) {
+        // Without the marker a crash would leave no strike: take no risk on cached data.
+        LOG_WARNING(Common_Filesystem, "Couldn't write {}; building nothing from the cache",
+                    Common::FS::PathToUTF8String(boot_marker));
+        build_at_boot = false;
+        read_driver_cache = false;
     }
     const auto migration =
         MigrateLegacyPipelineCache(base_dir, pipeline_cache_filename, MaxUsedPipelineAge(device));
@@ -1795,7 +1804,10 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
         }
         vulkan_pipeline_cache = LoadVulkanPipelineCache(vulkan_pipeline_cache_filename,
                                                         CACHE_VERSION, read_driver_cache);
-        if (!read_driver_cache && std::filesystem::exists(vulkan_pipeline_cache_filename)) {
+        std::error_code size_error;
+        const auto blob_size =
+            std::filesystem::file_size(vulkan_pipeline_cache_filename, size_error);
+        if (!read_driver_cache && !size_error && blob_size > 0) {
             // The unread blob is the crash's evidence, or another session's cache: hold this
             // session's saves over it until the fresh cache has content of its own. An empty
             // cache still serializes its header, so measure that size now as the baseline.
@@ -1812,6 +1824,8 @@ void PipelineCache::LoadDiskResources(u64 title_id, std::stop_token stop_loading
     }
     LoadPipelinesV2(title_id, std::move(log_v2), stop_loading, callback, load_begin, precache,
                     build_at_boot);
+    // The checkpoint interval counts play, not the load.
+    used_pipelines_saved = std::chrono::steady_clock::now();
 }
 
 bool PipelineCache::KeyFitsDevice(const GraphicsPipelineCacheKey& key) const {
@@ -3219,11 +3233,11 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
             return nullptr;
         }
         constexpr auto save_interval = std::chrono::seconds{15};
-        if (used_this_session.insert(pipeline).second &&
-            std::chrono::steady_clock::now() - used_pipelines_saved > save_interval) {
+        const bool checkpoint =
+            used_this_session.insert(pipeline).second &&
+            std::chrono::steady_clock::now() - used_pipelines_saved > save_interval;
+        if (checkpoint) {
             SaveUsedPipelines();
-            // Real play past the boot: the cache it loaded from did not kill this session.
-            ClearBootStrikes();
         }
         if (current_pipeline) {
             current_pipeline->AddTransition(pipeline);
@@ -3233,7 +3247,12 @@ GraphicsPipeline* PipelineCache::CurrentGraphicsPipelineSlowPath() {
         }
         current_pipeline = pipeline;
         current_pipeline->MarkUsed(frame_count);
-        return BuiltPipeline(current_pipeline);
+        GraphicsPipeline* const built = BuiltPipeline(current_pipeline);
+        if (checkpoint && built) {
+            // Real play past the boot: the cache it loaded from did not kill this session.
+            ClearBootStrikes();
+        }
+        return built;
     };
     const auto take_async_entry = [&](auto async_it) {
         auto entry = std::move(async_it->second);
@@ -5395,6 +5414,11 @@ bool PipelineCache::SerializeVulkanPipelineCache(const std::filesystem::path& fi
         }
         return false;
     }
+    // Held through the replacement so ClearBootStrikes can't quarantine the file midway.
+    std::unique_lock preserve_lock{unread_driver_blob_mutex, std::defer_lock};
+    if (keep_unread_driver_blob) {
+        preserve_lock.lock();
+    }
     if (!VideoCommon::MayReplaceUnreadDriverBlob(keep_unread_driver_blob, cache_size,
                                                  unread_driver_blob_baseline)) {
         // The blob a recovery boot left unread stays for diagnosis while the fresh cache is empty.
@@ -5402,7 +5426,6 @@ bool PipelineCache::SerializeVulkanPipelineCache(const std::filesystem::path& fi
                  "Keeping the unread Vulkan driver pipeline cache blob for diagnosis");
         return false;
     }
-    keep_unread_driver_blob = false;
     if (result == VK_INCOMPLETE) {
         LOG_INFO(Render_Vulkan,
                  "Saving part of the Vulkan driver pipeline cache ({} bytes): pipelines were "
@@ -5447,6 +5470,9 @@ bool PipelineCache::SerializeVulkanPipelineCache(const std::filesystem::path& fi
         std::filesystem::remove(temporary, error);
         return false;
     }
+    if (preserve_lock.owns_lock()) {
+        keep_unread_driver_blob = false;
+    }
 
     LOG_INFO(Render_Vulkan, "Vulkan driver pipelines cached at: {}",
              Common::FS::PathToUTF8String(filename));
@@ -5482,6 +5508,10 @@ vk::PipelineCache PipelineCache::LoadVulkanPipelineCache(const std::filesystem::
         file.exceptions(std::ifstream::failbit);
         const auto end{file.tellg()};
         file.seekg(0, std::ios::beg);
+        if (end == std::streampos{0}) {
+            // Left by a quarantine to hold the name until a save replaces it.
+            return create_pipeline_cache(0, nullptr);
+        }
 
         std::array<char, 8> magic_number;
         u32 cache_version;

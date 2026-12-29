@@ -1264,8 +1264,8 @@ TEST_CASE("Clearing the boot strikes moves an unreplaced unread driver blob asid
     // The recovery session held every save (its fresh cache never outgrew the baseline), then
     // ended clean: the strikes may only go once the blob they indict is out of the read path
     REQUIRE(VideoCommon::QuarantineUnreadDriverBlob(blob));
-    // The next boot finds nothing at the usual path and starts the driver cache fresh
-    CHECK_FALSE(std::filesystem::exists(blob));
+    // An empty file holds the usual path, so no older cache is carried back over it
+    CHECK(std::filesystem::file_size(blob) == 0);
     // ... while the suspect blob stays on disk for diagnosis, bytes unchanged
     auto quarantined = blob;
     quarantined += ".unread";
@@ -1279,5 +1279,5 @@ TEST_CASE("Clearing the boot strikes moves an unreplaced unread driver blob asid
     // A later quarantine replaces an earlier one rather than failing or piling up
     WriteCache(blob, Magic, VideoCommon::VulkanPipelineCacheVersion, "second");
     CHECK(VideoCommon::QuarantineUnreadDriverBlob(blob));
-    CHECK_FALSE(std::filesystem::exists(blob));
+    CHECK(std::filesystem::file_size(blob) == 0);
 }

@@ -258,7 +258,10 @@ inline PipelineCacheClear ClearPipelineCache(const std::filesystem::path& direct
     u32 strikes{};
     const auto* const first = content.data() + begin;
     const auto* const last = content.data() + content.size();
-    if (std::from_chars(first, last, strikes).ec != std::errc{} || strikes == 0) {
+    const auto [end, error_code] = std::from_chars(first, last, strikes);
+    if (error_code != std::errc{} || strikes == 0 ||
+        std::string_view(end, static_cast<size_t>(last - end)).find_first_not_of(" \t\r\n") !=
+            std::string_view::npos) {
         return 1;
     }
     return strikes;
@@ -266,9 +269,11 @@ inline PipelineCacheClear ClearPipelineCache(const std::filesystem::path& direct
 
 /// One small truncating write; a crash can leave garbage, which ReadBootStrikes reads as one
 /// strike.
-inline void WriteBootStrikes(const std::filesystem::path& marker, u32 strikes) {
+[[nodiscard]] inline bool WriteBootStrikes(const std::filesystem::path& marker, u32 strikes) {
     std::ofstream stream(marker, std::ios::binary | std::ios::trunc);
     stream << strikes << '\n';
+    stream.close();
+    return !stream.fail();
 }
 
 /// What a boot does with a title's shader cache files, from the boot marker's state (#2165).
@@ -311,7 +316,14 @@ struct BootCachePlan {
     std::filesystem::remove(quarantine, error);
     error.clear();
     std::filesystem::rename(filename, quarantine, error);
-    return !error;
+    if (error) {
+        return false;
+    }
+    // An empty file holds the name, so CarryOverPipelineCache doesn't copy an older cache, which
+    // may hold the same suspect bytes, back into the read path.
+    std::ofstream placeholder(filename, std::ios::binary);
+    placeholder.close();
+    return !placeholder.fail();
 }
 
 } // namespace VideoCommon
