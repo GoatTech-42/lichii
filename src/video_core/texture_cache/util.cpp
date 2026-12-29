@@ -647,20 +647,17 @@ bool IsImageSizeSupported(const ImageInfo& info) noexcept {
     constexpr u64 MaxImageBytes = std::numeric_limits<u32>::max();
     const bool linear = info.type == ImageType::Buffer || info.type == ImageType::Linear;
     // An array may be processed layer by layer (sparse layers), so only a layer of it has to fit.
-    const u64 layers = linear ? 1 : u64((std::max)(info.resources.layers, 1));
+    // A multisampled image is uploaded whole.
+    const u64 layers =
+        linear || info.num_samples > 1 ? 1 : u64((std::max)(info.resources.layers, 1));
     if (CalculateUnswizzledSizeBytes(info) / layers > MaxImageBytes) {
         return false;
     }
-    // Other formats are only converted on some devices, where ConvertedSizeFits bounds them.
-    if (IsPixelFormatASTC(info.format)) {
-        if (CalculateConvertedSizeBytes(info) > MaxImageBytes) {
-            return false;
-        }
-        // The CPU decoder addresses the slices of a 3D level in u32.
-        if (info.type == ImageType::e3D &&
-            u64{info.size.width} * info.size.height * info.size.depth * 4 > MaxImageBytes) {
-            return false;
-        }
+    // Formats are only converted on some devices, where ConvertedSizeFits bounds them.
+    // The CPU decoder addresses the slices of a 3D ASTC level in u32.
+    if (IsPixelFormatASTC(info.format) && info.type == ImageType::e3D &&
+        u64{info.size.width} * info.size.height * info.size.depth * 4 > MaxImageBytes) {
+        return false;
     }
     if (linear) {
         return true;
@@ -743,8 +740,11 @@ u64 CalculateConvertedSizeBytes(const ImageInfo& info) noexcept {
 }
 
 bool ConvertedSizeFits(const ImageInfo& info) noexcept {
-    if (info.type == ImageType::Buffer || IsPixelFormatASTC(info.format)) {
+    if (info.type == ImageType::Buffer) {
         return true;
+    }
+    if (IsPixelFormatASTC(info.format)) {
+        return CalculateConvertedSizeBytes(info) <= (std::numeric_limits<u32>::max)();
     }
     u64 texels = 0;
     for (s32 level = 0; level < info.resources.levels; ++level) {
