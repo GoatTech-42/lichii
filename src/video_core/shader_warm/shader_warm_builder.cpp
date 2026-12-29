@@ -20,6 +20,7 @@
 
 #include "common/cityhash.h"
 #include "common/fs/fs_util.h"
+#include "common/fs/host_path.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 #include "common/thread.h"
@@ -48,8 +49,9 @@ constexpr std::string_view StagePacks = "Reading asset packs (MiB)";
 constexpr size_t MaxPendingJobs = 2048;
 
 fs::path TitleDir(u64 title_id) {
-    return Common::FS::GetEdenPath(Common::FS::EdenPath::ShaderDir) /
-           fmt::format("{:016x}", title_id);
+    const auto& root = Common::FS::GetEdenPath(Common::FS::EdenPath::ShaderDir);
+    return Common::FS::NativePath(root / fmt::format("{:016x}", title_id),
+                                  Common::FS::PathUsage::Tree);
 }
 
 struct ArchiveFile {
@@ -127,7 +129,7 @@ std::optional<std::string> OpenGame(Core::System& system, const fs::path& game_p
         if (const auto base = game.nup->FindBasePackage()) {
             packages.push_back(*base);
         }
-        if (const auto update = game.nup->FindBestUpdatePackage()) {
+        if (const auto update = game.nup->FindEnabledUpdatePackage()) {
             packages.push_back(*update);
         }
         std::sort(packages.begin(), packages.end());
@@ -582,7 +584,10 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
     steps.Advance("output preparation");
     report(StageReading, 0, 0);
 
-    const fs::path output_dir = options.output_dir.empty() ? TitleDir(title_id) : options.output_dir;
+    const auto output_dir =
+        options.output_dir.empty()
+            ? TitleDir(title_id)
+            : Common::FS::NativePath(options.output_dir, Common::FS::PathUsage::Tree);
     std::error_code ec;
     fs::create_directories(output_dir, ec);
     const fs::path compute_path = output_dir / "warm-compute.bin";
@@ -605,8 +610,10 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
     if (const auto error = OpenGame(system, game_path, game, steps)) {
         return fail(*error);
     }
-    const bool loose_exefs =
-        game.loader && game.loader->GetFileType() == Loader::FileType::DeconstructedRomDirectory;
+    // A header probe opens a loose file or decodes a NUP member, so those only probe PDAT paths.
+    const bool probe_pdat_paths_only =
+        game.nup != nullptr ||
+        (game.loader && game.loader->GetFileType() == Loader::FileType::DeconstructedRomDirectory);
 
     // Archive list, in the offline pipeline's order: every shader archive of each package, then
     // each package's effects, sorted by path inside a package (see ClassifyGameFile).
@@ -640,7 +647,7 @@ Result BuildWarmFilesWith(Core::System& system, const fs::path& game_path, u64 t
             case GameFileKind::Other: {
                 const auto size = file.file->GetSize();
                 if (IsFramePack({}, file.path, size) ||
-                    (size >= 4 && (!loose_exefs || IsPdatPackPath(file.path)) &&
+                    (size >= 4 && (!probe_pdat_paths_only || IsPdatPackPath(file.path)) &&
                      IsFramePack(file.file->ReadBytes(4, 0), file.path, size))) {
                     packs.push_back(file);
                 }

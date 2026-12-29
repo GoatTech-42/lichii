@@ -4,7 +4,10 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <atomic>
 #include <cctype>
+#include <climits>
+#include <cstdlib>
 #include <iostream>
 #include <sstream>
 #include "common/container/unordered_map.h"
@@ -15,13 +18,13 @@
 #include "common/fs/fs_android.h"
 #endif
 #include "common/fs/fs_paths.h"
+#include "common/fs/host_path.h"
 #include "common/fs/path_util.h"
 #include "common/logging.h"
 
 #ifdef _WIN32
 #include <shlobj.h> // Used in GetExeDirectory()
 #else
-#include <cstdlib>     // Used in Get(Home/Data)Directory()
 #include <pwd.h>       // Used in GetHomeDirectory()
 #include <sys/types.h> // Used in GetHomeDirectory()
 #include <unistd.h>    // Used in GetDataDirectory()
@@ -42,16 +45,6 @@
 #include <CoreFoundation/CFURL.h>    // Used in GetBundleDirectory()
 #ifdef availability
 #undef availability
-#endif
-#endif
-
-#ifndef MAX_PATH
-#ifdef _WIN32
-// This is the maximum number of UTF-16 code units permissible in Windows file paths
-#define MAX_PATH 260
-#else
-// This is the maximum number of UTF-8 code units permissible in all other OSes' file paths
-#define MAX_PATH 1024
 #endif
 #endif
 
@@ -222,13 +215,20 @@ bool ValidatePath(const fs::path& path) {
     }
 
 #ifdef _WIN32
-    if (path.u16string().size() >= MAX_PATH) {
+    const bool too_long = path.native().size() > 255 && NativePath(path).native().size() >= 32767;
+#elif defined(PATH_MAX)
+    const bool too_long = path.native().size() >= PATH_MAX;
+#else
+    const bool too_long = false;
+#endif
+    if (too_long) {
         LOG_ERROR(Common_Filesystem, "Input path is too long, path={}", PathToUTF8String(path));
         return false;
     }
-#else
-    if (path.u8string().size() >= MAX_PATH) {
-        LOG_ERROR(Common_Filesystem, "Input path is too long, path={}", PathToUTF8String(path));
+#if defined(_WIN32) || (defined(__linux__) && !defined(__ANDROID__))
+    if (path.native().size() > 255 &&
+        std::ranges::any_of(path, [](const fs::path& part) { return part.native().size() > 255; })) {
+        LOG_ERROR(Common_Filesystem, "File or folder name is too long, path={}", PathToUTF8String(path));
         return false;
     }
 #endif
@@ -332,17 +332,45 @@ void CreateEdenPaths() {
 #ifdef _WIN32
 
 fs::path GetExeDirectory() {
-    wchar_t exe_path[MAX_PATH];
-
-    if (GetModuleFileNameW(nullptr, exe_path, MAX_PATH) == 0) {
-        LOG_ERROR(Common_Filesystem,
-                  "Failed to get the path to the executable of the current process");
+    std::wstring exe_path(MAX_PATH, L'\0');
+    for (;;) {
+        const auto length = GetModuleFileNameW(nullptr, exe_path.data(),
+                                               static_cast<DWORD>(exe_path.size()));
+        if (!length) {
+            LOG_ERROR(Common_Filesystem, "Failed to get the path to the executable");
+            return {};
+        }
+        if (length < exe_path.size()) {
+            exe_path.resize(length);
+            return fs::path{exe_path}.parent_path();
+        }
+        exe_path.resize(exe_path.size() * 2);
     }
-
-    return fs::path{exe_path}.parent_path();
 }
 
 fs::path GetAppDataRoamingDirectory() {
+    // EDEN_APPDATA_ROAMING stands in for the known folder, as XDG_DATA_HOME and the like do on
+    // other systems, so that a test run can keep away from the user's own data: the paths the
+    // path manager hands out (unless a portable "user" folder beside the executable wins), the
+    // legacy emulators' folders checked for import, and the switch file. It does not cover the
+    // temporary folder (TMP and TEMP). The known folder ignores %APPDATA%, which a user's
+    // environment may set for other reasons. A relative value is ignored, as the XDG variables'
+    // are, and said so: a run that meant to be isolated would otherwise use the real folder
+    // without a sign (cmd's `set NAME="C:\dir"` keeps the quotes, which make it relative).
+    if (const wchar_t* const override_path = _wgetenv(L"EDEN_APPDATA_ROAMING")) {
+        const fs::path path{override_path};
+        if (path.is_absolute()) {
+            return path;
+        }
+        static std::atomic_flag warned = ATOMIC_FLAG_INIT;
+        if (!warned.test_and_set()) {
+            LOG_WARNING(Common_Filesystem,
+                        "EDEN_APPDATA_ROAMING is set but not an absolute path ({}): it is ignored, "
+                        "and the user's %APPDATA% folder is used",
+                        PathToUTF8String(path));
+        }
+    }
+
     PWSTR appdata_roaming_path = nullptr;
 
     SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &appdata_roaming_path);

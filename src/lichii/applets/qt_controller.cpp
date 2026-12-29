@@ -6,7 +6,10 @@
 #include <algorithm>
 #include <thread>
 
+#include <QFile>
+
 #include "common/assert.h"
+#include "common/logging.h"
 #include "common/settings.h"
 #include "common/settings_enums.h"
 #include "common/string_util.h"
@@ -26,6 +29,8 @@
 #include "lichii/configuration/input_profiles.h"
 #include "lichii/main_window.h"
 #include "lichii/util/controller_navigation.h"
+#include "lichii/spotlight/big_picture.h"
+#include "lichii/spotlight/theme.h"
 
 namespace {
 
@@ -42,16 +47,17 @@ void UpdateController(Core::HID::EmulatedController* controller,
 
 // Returns true if the given controller type is compatible with the given parameters.
 bool IsControllerCompatible(Core::HID::NpadStyleIndex controller_type,
-                            Core::Frontend::ControllerParameters parameters) {
+                            const Core::Frontend::ControllerParameters& parameters,
+                            Core::HID::NpadStyleTag active) {
     switch (controller_type) {
     case Core::HID::NpadStyleIndex::Fullkey:
         return parameters.allow_pro_controller;
     case Core::HID::NpadStyleIndex::JoyconDual:
-        return parameters.allow_dual_joycons;
+        return parameters.AllowsJoyDual();
     case Core::HID::NpadStyleIndex::JoyconLeft:
-        return parameters.allow_left_joycon;
+        return parameters.AllowsJoyLeft(active);
     case Core::HID::NpadStyleIndex::JoyconRight:
-        return parameters.allow_right_joycon;
+        return parameters.AllowsJoyRight(active);
     case Core::HID::NpadStyleIndex::Handheld:
         return parameters.enable_single_mode && parameters.allow_handheld;
     case Core::HID::NpadStyleIndex::GameCube:
@@ -66,10 +72,17 @@ bool IsControllerCompatible(Core::HID::NpadStyleIndex controller_type,
 QtControllerSelectorDialog::QtControllerSelectorDialog(
     QWidget* parent, Core::Frontend::ControllerParameters parameters_,
     InputCommon::InputSubsystem* input_subsystem_, Core::System& system_)
-    : QDialog(parent), ui(std::make_unique<Ui::QtControllerSelectorDialog>()),
+    : Spotlight::Dialog(parent), ui(std::make_unique<Ui::QtControllerSelectorDialog>()),
       parameters(std::move(parameters_)), input_subsystem{input_subsystem_},
       input_profiles(std::make_unique<InputProfiles>()), system{system_} {
     ui->setupUi(this);
+    QFile sheet(QStringLiteral(":/lichii/controller.qss"));
+    if (sheet.open(QIODevice::ReadOnly)) {
+        setStyleSheet(Spotlight::ResolveStyleSheet(QString::fromUtf8(sheet.readAll())));
+    }
+    SetIcon(u"game-controller", Spotlight::Color::Purple());
+    SetCardWidth(900);
+    ui->inputConfigButton->setIcon(Spotlight::Icon(u"plus", Spotlight::Color::Text(), 16));
 
     player_widgets = {
         ui->widgetPlayer1, ui->widgetPlayer2, ui->widgetPlayer3, ui->widgetPlayer4,
@@ -118,11 +131,6 @@ QtControllerSelectorDialog::QtControllerSelectorDialog(
         ui->comboPlayer7Emulated, ui->comboPlayer8Emulated,
     };
 
-    player_labels = {
-        ui->labelPlayer1, ui->labelPlayer2, ui->labelPlayer3, ui->labelPlayer4,
-        ui->labelPlayer5, ui->labelPlayer6, ui->labelPlayer7, ui->labelPlayer8,
-    };
-
     connected_controller_labels = {
         ui->labelConnectedPlayer1, ui->labelConnectedPlayer2, ui->labelConnectedPlayer3,
         ui->labelConnectedPlayer4, ui->labelConnectedPlayer5, ui->labelConnectedPlayer6,
@@ -148,7 +156,15 @@ QtControllerSelectorDialog::QtControllerSelectorDialog(
 
     LoadConfiguration();
 
-    controller_navigation = new ControllerNavigation(system.HIDCore(), this);
+    if (!Spotlight::IsBigPictureActive()) {
+        setProperty("ownsControllerNavigation", true);
+        controller_navigation = new ControllerNavigation(system.HIDCore(), this);
+        connect(controller_navigation, &ControllerNavigation::TriggerKeyboardEvent, this,
+                [this](Qt::Key key) {
+                    QCoreApplication::postEvent(
+                        this, new QKeyEvent(QEvent::KeyPress, key, Qt::NoModifier));
+                });
+    }
 
     for (std::size_t i = 0; i < NUM_PLAYERS; ++i) {
         SetExplainText(i);
@@ -218,12 +234,6 @@ QtControllerSelectorDialog::QtControllerSelectorDialog(
     connect(ui->buttonBox, &QDialogButtonBox::accepted, this,
             &QtControllerSelectorDialog::ApplyConfiguration);
 
-    connect(controller_navigation, &ControllerNavigation::TriggerKeyboardEvent,
-            [this](Qt::Key key) {
-                QKeyEvent* event = new QKeyEvent(QEvent::KeyPress, key, Qt::NoModifier);
-                QCoreApplication::postEvent(this, event);
-            });
-
     // Enhancement: Check if the parameters have already been met before disconnecting controllers.
     // If all the parameters are met AND only allows a single player,
     // stop the constructor here as we do not need to continue.
@@ -237,12 +247,12 @@ QtControllerSelectorDialog::QtControllerSelectorDialog(
             player->setChecked(false);
         }
     }
-
-    resize(0, 0);
 }
 
 QtControllerSelectorDialog::~QtControllerSelectorDialog() {
-    controller_navigation->UnloadController();
+    if (controller_navigation) {
+        controller_navigation->UnloadController();
+    }
     system.HIDCore().DisableAllControllerConfiguration();
 }
 
@@ -250,6 +260,7 @@ int QtControllerSelectorDialog::exec() {
     if (parameters_met && parameters.enable_single_mode) {
         return QDialog::Accepted;
     }
+    setWindowFlag(Qt::FramelessWindowHint);
     return QDialog::exec();
 }
 
@@ -351,6 +362,14 @@ bool QtControllerSelectorDialog::CheckIfParametersMet() {
     const auto min_supported_players = parameters.enable_single_mode ? 1 : parameters.min_players;
     const auto max_supported_players = parameters.enable_single_mode ? 1 : parameters.max_players;
 
+    const bool enough_players = num_connected_players >= min_supported_players &&
+                                num_connected_players <= max_supported_players;
+    ui->labelConnected->setText(
+        QStringLiteral("<span style=\"color: %1\">\u25cf</span> %2")
+            .arg(
+                (enough_players ? Spotlight::Color::Success() : Spotlight::Color::Warning()).name(),
+                tr("%n Connected", nullptr, num_connected_players)));
+
     // First, check against the number of connected players.
     if (num_connected_players < min_supported_players ||
         num_connected_players > max_supported_players) {
@@ -369,7 +388,7 @@ bool QtControllerSelectorDialog::CheckIfParametersMet() {
 
             const auto compatible = IsControllerCompatible(
                 GetControllerTypeFromIndex(emulated_controllers[index]->currentIndex(), index),
-                parameters);
+                parameters, system.HIDCore().GetSupportedStyleTag());
 
             // If any controller is found to be incompatible, return false early.
             if (!compatible) {
@@ -387,58 +406,23 @@ bool QtControllerSelectorDialog::CheckIfParametersMet() {
 }
 
 void QtControllerSelectorDialog::SetSupportedControllers() {
-    const QString theme = [] {
-        if (QIcon::themeName().contains(QStringLiteral("dark"))) {
-            return QStringLiteral("_dark");
-        } else if (QIcon::themeName().contains(QStringLiteral("midnight"))) {
-            return QStringLiteral("_midnight");
-        } else {
-            return QString{};
-        }
-    }();
-
-    if (parameters.enable_single_mode && parameters.allow_handheld) {
-        ui->controllerSupported1->setStyleSheet(
-            QStringLiteral("image: url(:/controller/applet_handheld%0); ").arg(theme));
-    } else {
-        ui->controllerSupported1->setStyleSheet(
-            QStringLiteral("image: url(:/controller/applet_handheld%0_disabled); ").arg(theme));
+    ui->controllerSupported1->setVisible(parameters.enable_single_mode &&
+                                         parameters.allow_handheld);
+    ui->controllerSupported2->setVisible(parameters.AllowsJoyDual());
+    if (parameters.allow_joycon_2_pair) {
+        ui->controllerSupported2->setText(tr("Joy-Con 2 Pair (emulated)"));
     }
-
-    if (parameters.allow_dual_joycons) {
-        ui->controllerSupported2->setStyleSheet(
-            QStringLiteral("image: url(:/controller/applet_dual_joycon%0); ").arg(theme));
-    } else {
-        ui->controllerSupported2->setStyleSheet(
-            QStringLiteral("image: url(:/controller/applet_dual_joycon%0_disabled); ").arg(theme));
+    ui->controllerSupported3->setVisible(parameters.allow_left_joycon);
+    ui->controllerSupported4->setVisible(parameters.allow_right_joycon);
+    if (parameters.require_left_joycon_2) {
+        ui->controllerSupported3->setText(tr("Left Joy-Con 2 (emulated)"));
     }
-
-    if (parameters.allow_left_joycon) {
-        ui->controllerSupported3->setStyleSheet(
-            QStringLiteral("image: url(:/controller/applet_joycon_left%0); ").arg(theme));
-    } else {
-        ui->controllerSupported3->setStyleSheet(
-            QStringLiteral("image: url(:/controller/applet_joycon_left%0_disabled); ").arg(theme));
+    if (parameters.require_right_joycon_2) {
+        ui->controllerSupported4->setText(tr("Right Joy-Con 2 (emulated)"));
     }
+    ui->controllerSupported5->setVisible(parameters.allow_pro_controller);
+    ui->controllerSupported6->setVisible(parameters.allow_gamecube_controller);
 
-    if (parameters.allow_right_joycon) {
-        ui->controllerSupported4->setStyleSheet(
-            QStringLiteral("image: url(:/controller/applet_joycon_right%0); ").arg(theme));
-    } else {
-        ui->controllerSupported4->setStyleSheet(
-            QStringLiteral("image: url(:/controller/applet_joycon_right%0_disabled); ").arg(theme));
-    }
-
-    if (parameters.allow_pro_controller || parameters.allow_gamecube_controller) {
-        ui->controllerSupported5->setStyleSheet(
-            QStringLiteral("image: url(:/controller/applet_pro_controller%0); ").arg(theme));
-    } else {
-        ui->controllerSupported5->setStyleSheet(
-            QStringLiteral("image: url(:/controller/applet_pro_controller%0_disabled); ")
-                .arg(theme));
-    }
-
-    // enable_single_mode overrides min_players and max_players.
     if (parameters.enable_single_mode) {
         ui->numberSupportedLabel->setText(QStringLiteral("1"));
         return;
@@ -454,6 +438,10 @@ void QtControllerSelectorDialog::SetSupportedControllers() {
 
 void QtControllerSelectorDialog::SetEmulatedControllers(std::size_t player_index) {
     const auto npad_style_set = system.HIDCore().GetSupportedStyleTag();
+    if (player_index == 0) {
+        LOG_INFO(Service_HID, "Controller Applet selector: active_styles={:#010x}",
+                 static_cast<u32>(npad_style_set.raw));
+    }
     auto& pairs = index_controller_type_pairs[player_index];
 
     pairs.clear();
@@ -469,16 +457,20 @@ void QtControllerSelectorDialog::SetEmulatedControllers(std::size_t player_index
         add_item(Core::HID::NpadStyleIndex::Fullkey, tr("Pro Controller"));
     }
 
-    if (npad_style_set.joycon_dual == 1) {
-        add_item(Core::HID::NpadStyleIndex::JoyconDual, tr("Dual Joycons"));
+    if (npad_style_set.SupportsJoyDual()) {
+        add_item(Core::HID::NpadStyleIndex::JoyconDual,
+                 npad_style_set.RequestsJoyDual2() ? tr("Joy-Con 2 Pair (emulated)")
+                                                  : tr("Dual Joycons"));
     }
 
-    if (npad_style_set.joycon_left == 1) {
-        add_item(Core::HID::NpadStyleIndex::JoyconLeft, tr("Left Joycon"));
+    if (npad_style_set.SupportsJoyLeft()) {
+        add_item(Core::HID::NpadStyleIndex::JoyconLeft,
+                 npad_style_set.RequestsJoyLeft2() ? tr("Left Joy-Con 2") : tr("Left Joycon"));
     }
 
-    if (npad_style_set.joycon_right == 1) {
-        add_item(Core::HID::NpadStyleIndex::JoyconRight, tr("Right Joycon"));
+    if (npad_style_set.SupportsJoyRight()) {
+        add_item(Core::HID::NpadStyleIndex::JoyconRight,
+                 npad_style_set.RequestsJoyRight2() ? tr("Right Joy-Con 2") : tr("Right Joycon"));
     }
 
     if (player_index == 0 && npad_style_set.handheld == 1) {
@@ -544,49 +536,26 @@ int QtControllerSelectorDialog::GetIndexFromControllerType(Core::HID::NpadStyleI
 }
 
 void QtControllerSelectorDialog::UpdateControllerIcon(std::size_t player_index) {
-    if (!player_groupboxes[player_index]->isChecked()) {
-        connected_controller_icons[player_index]->setStyleSheet(QString{});
-        player_labels[player_index]->show();
-        return;
-    }
-
-    const QString stylesheet = [this, player_index] {
+    const bool known = [this, player_index] {
+        if (!player_groupboxes[player_index]->isChecked()) {
+            return false;
+        }
         switch (GetControllerTypeFromIndex(emulated_controllers[player_index]->currentIndex(),
                                            player_index)) {
         case Core::HID::NpadStyleIndex::Fullkey:
         case Core::HID::NpadStyleIndex::GameCube:
-            return QStringLiteral("image: url(:/controller/applet_pro_controller%0); ");
         case Core::HID::NpadStyleIndex::JoyconDual:
-            return QStringLiteral("image: url(:/controller/applet_dual_joycon%0); ");
         case Core::HID::NpadStyleIndex::JoyconLeft:
-            return QStringLiteral("image: url(:/controller/applet_joycon_left%0); ");
         case Core::HID::NpadStyleIndex::JoyconRight:
-            return QStringLiteral("image: url(:/controller/applet_joycon_right%0); ");
         case Core::HID::NpadStyleIndex::Handheld:
-            return QStringLiteral("image: url(:/controller/applet_handheld%0); ");
+            return true;
         default:
-            return QString{};
+            return false;
         }
     }();
-
-    if (stylesheet.isEmpty()) {
-        connected_controller_icons[player_index]->setStyleSheet(QString{});
-        player_labels[player_index]->show();
-        return;
-    }
-
-    const QString theme = [] {
-        if (QIcon::themeName().contains(QStringLiteral("dark"))) {
-            return QStringLiteral("_dark");
-        } else if (QIcon::themeName().contains(QStringLiteral("midnight"))) {
-            return QStringLiteral("_midnight");
-        } else {
-            return QString{};
-        }
-    }();
-
-    connected_controller_icons[player_index]->setStyleSheet(stylesheet.arg(theme));
-    player_labels[player_index]->hide();
+    connected_controller_icons[player_index]->setPixmap(Spotlight::IconPixmap(
+        u"game-controller", 20, known ? Spotlight::Color::Success() : Spotlight::Color::TextMuted(),
+        devicePixelRatioF()));
 }
 
 void QtControllerSelectorDialog::UpdateControllerState(std::size_t player_index) {
@@ -758,25 +727,15 @@ QtControllerSelector::QtControllerSelector(MainWindow& parent) {
             &MainWindow::ControllerSelectorReconfigureControllers, Qt::QueuedConnection);
     connect(this, &QtControllerSelector::MainWindowRequestExit, &parent,
             &MainWindow::ControllerSelectorRequestExit, Qt::QueuedConnection);
-    connect(&parent, &MainWindow::ControllerSelectorReconfigureFinished, this,
-            &QtControllerSelector::MainWindowReconfigureFinished, Qt::QueuedConnection);
 }
 
 QtControllerSelector::~QtControllerSelector() = default;
 
 void QtControllerSelector::Close() const {
-    callback = {};
     emit MainWindowRequestExit();
 }
 
 void QtControllerSelector::ReconfigureControllers(
-    ReconfigureCallback callback_, const Core::Frontend::ControllerParameters& parameters) const {
-    callback = std::move(callback_);
-    emit MainWindowReconfigureControllers(parameters);
-}
-
-void QtControllerSelector::MainWindowReconfigureFinished(bool is_success) {
-    if (callback) {
-        callback(is_success);
-    }
+    ReconfigureCallback callback, const Core::Frontend::ControllerParameters& parameters) const {
+    emit MainWindowReconfigureControllers(parameters, callback);
 }
