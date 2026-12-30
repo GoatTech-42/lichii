@@ -189,6 +189,23 @@ TEST_CASE("A rejected splitter update keeps the connections it changed",
     REQUIRE(fixture.splitter_context.GetInfo(0).HasNewConnection());
 }
 
+TEST_CASE("Kept connection flags survive one successful splitter update",
+          "[audio][renderer][splitter]") {
+    SplitterFixture fixture;
+    std::vector<u8> empty;
+    SplitterFixture::WriteSplitterHeader(empty, 0, 0);
+    REQUIRE(fixture.RunSplitterUpdate(empty).IsSuccess());
+    REQUIRE_FALSE(fixture.splitter_context.GetInfo(0).HasNewConnection());
+
+    fixture.splitter_context.GetInfo(0).SetNewConnectionFlag();
+    fixture.splitter_context.KeepNewConnectionFlags();
+    REQUIRE(fixture.RunSplitterUpdate(empty).IsSuccess());
+    REQUIRE(fixture.splitter_context.GetInfo(0).HasNewConnection());
+    // The update after that clears them as usual.
+    REQUIRE(fixture.RunSplitterUpdate(empty).IsSuccess());
+    REQUIRE_FALSE(fixture.splitter_context.GetInfo(0).HasNewConnection());
+}
+
 TEST_CASE("Splitter updates apply in-range records", "[audio][renderer][splitter]") {
     SplitterFixture fixture;
     std::vector<u8> section;

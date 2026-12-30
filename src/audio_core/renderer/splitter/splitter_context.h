@@ -91,6 +91,14 @@ public:
     void ClearAllNewConnectionFlag();
 
     /**
+     * Keep the new connection flags through the next update, for a caller that could not finish
+     * rebuilding the mix connections after a successful splitter update.
+     */
+    void KeepNewConnectionFlags() {
+        update_rejected = true;
+    }
+
+    /**
      * Initialize the context.
      *
      * @param behavior - Used to check for splitter support.
